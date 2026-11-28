@@ -1,0 +1,14 @@
+{
+  "0": "protocol.h",
+  "1": "test_protocol.c",
+  "2": "test_serialization_bounds",
+  "3": "protocol.c",
+  "4": "test_framing_socketpair",
+  "7": "main",
+  "8": "test_server_concurrency.py",
+  "9": "net_client.c",
+  "10": "net_client.h",
+  "11": "client_handler.c",
+  "12": "client_handler.h",
+  "13": "session.h"
+}

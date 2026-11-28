@@ -1,1 +1,4 @@
-{"0": "Client GUI Entry", "1": "Protocol Header Definitions", "2": "Network Client Module", "3": "Protocol Implementation", "4": "Server Client Handler", "5": "Server Entry Point", "6": "Server Storage Header"}
+{
+  "5": "Server Entry Point",
+  "6": "Server Storage Header"
+}
