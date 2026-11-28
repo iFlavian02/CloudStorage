@@ -1,0 +1,44 @@
+{
+  "client/gui_main.c": {
+    "mtime": 1795869474.3889751,
+    "seen": 1795870211.7040684,
+    "ast_hash": "f7b74074ced7df2f4792c55542f1ff4f",
+    "semantic_hash": "f7b74074ced7df2f4792c55542f1ff4f"
+  },
+  "client/net_client.c": {
+    "mtime": 1795868699.5971239,
+    "seen": 1795870211.704079,
+    "ast_hash": "d41d8cd98f00b204e9800998ecf8427e",
+    "semantic_hash": "d41d8cd98f00b204e9800998ecf8427e"
+  },
+  "common/protocol.c": {
+    "mtime": 1795868601.3372738,
+    "seen": 1795870211.7040825,
+    "ast_hash": "d41d8cd98f00b204e9800998ecf8427e",
+    "semantic_hash": "d41d8cd98f00b204e9800998ecf8427e"
+  },
+  "common/protocol.h": {
+    "mtime": 1795869529.1487198,
+    "seen": 1795870211.7040846,
+    "ast_hash": "16c0646179c250ee75ce2357a6a00a14",
+    "semantic_hash": "16c0646179c250ee75ce2357a6a00a14"
+  },
+  "server/client_handler.c": {
+    "mtime": 1795868635.4340718,
+    "seen": 1795870211.7040865,
+    "ast_hash": "d41d8cd98f00b204e9800998ecf8427e",
+    "semantic_hash": "d41d8cd98f00b204e9800998ecf8427e"
+  },
+  "server/main.c": {
+    "mtime": 1795868594.668729,
+    "seen": 1795870211.704088,
+    "ast_hash": "d41d8cd98f00b204e9800998ecf8427e",
+    "semantic_hash": "d41d8cd98f00b204e9800998ecf8427e"
+  },
+  "server/storage.h": {
+    "mtime": 1795868657.7047567,
+    "seen": 1795870211.7040899,
+    "ast_hash": "d41d8cd98f00b204e9800998ecf8427e",
+    "semantic_hash": "d41d8cd98f00b204e9800998ecf8427e"
+  }
+}
