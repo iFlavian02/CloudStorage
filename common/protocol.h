@@ -50,6 +50,10 @@ typedef struct {
     uint32_t payload_len;
 } PcspHeader;
 
+/* Helper-e pentru logging */
+const char *pcsp_opcode_name(uint8_t op);
+const char *pcsp_status_name(uint16_t st);
+
 /* Transport framing (trateaza citiri/scrieri partiale si EINTR) */
 int pcsp_read_exact(int fd, void *buf, size_t len);
 int pcsp_write_exact(int fd, const void *buf, size_t len);
@@ -62,9 +66,15 @@ int pcsp_recv_frame(int fd, PcspHeader *hdr, uint8_t *payload_buf,
 int pcsp_buf_put_str(uint8_t *buf, size_t *offset, size_t cap, const char *str);
 int pcsp_buf_get_str(const uint8_t *buf, size_t *offset, size_t len,
                      char *out, size_t out_cap);
+int pcsp_buf_put_u8(uint8_t *buf, size_t *offset, size_t cap, uint8_t val);
+int pcsp_buf_get_u8(const uint8_t *buf, size_t *offset, size_t len, uint8_t *val);
 int pcsp_buf_put_u32(uint8_t *buf, size_t *offset, size_t cap, uint32_t val);
 int pcsp_buf_get_u32(const uint8_t *buf, size_t *offset, size_t len, uint32_t *val);
 int pcsp_buf_put_u64(uint8_t *buf, size_t *offset, size_t cap, uint64_t val);
 int pcsp_buf_get_u64(const uint8_t *buf, size_t *offset, size_t len, uint64_t *val);
+int pcsp_buf_put_bytes(uint8_t *buf, size_t *offset, size_t cap,
+                       const uint8_t *data, uint32_t data_len);
+int pcsp_buf_get_bytes(const uint8_t *buf, size_t *offset, size_t len,
+                       uint8_t *out, size_t out_cap, uint32_t *out_len);
 
 #endif
