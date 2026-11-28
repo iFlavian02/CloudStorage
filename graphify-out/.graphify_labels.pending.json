@@ -1,14 +1,14 @@
 {
   "0": "protocol.h",
   "1": "test_protocol.c",
-  "2": "test_serialization_bounds",
-  "3": "protocol.c",
-  "4": "test_framing_socketpair",
-  "7": "main",
+  "2": "protocol.c",
+  "3": "main.c",
+  "4": "client_thread_fn",
+  "5": "pcsp_buf_get_str",
+  "7": "ClientContext",
   "8": "test_server_concurrency.py",
   "9": "net_client.c",
   "10": "net_client.h",
   "11": "client_handler.c",
-  "12": "client_handler.h",
-  "13": "session.h"
+  "12": "gui_main.c"
 }
