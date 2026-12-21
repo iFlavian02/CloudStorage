@@ -84,6 +84,14 @@ int db_get_user_by_id(uint32_t user_id, DbUser *out_user);
 /* Insert file metadata. Returns DB_OK and writes new file_id if out_file_id != NULL. */
 int db_insert_file(const DbFile *file, uint32_t *out_file_id);
 
+/* Update block_size and SHA-256 hashes of the 4 storage blocks for file_id.
+ * Returns DB_OK, DB_ERR_NOT_FOUND, or error. */
+int db_update_file_blocks(uint32_t file_id, uint32_t block_size,
+                          const char hash_b0[CRYPTO_SHA256_HEX],
+                          const char hash_b1[CRYPTO_SHA256_HEX],
+                          const char hash_b2[CRYPTO_SHA256_HEX],
+                          const char hash_bp[CRYPTO_SHA256_HEX]);
+
 /* Fetch file metadata by ID. Returns DB_OK, DB_ERR_NOT_FOUND, or error. */
 int db_get_file(uint32_t file_id, DbFile *out_file);
 

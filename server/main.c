@@ -1,5 +1,9 @@
+#include "common/crypto.h"
+#include "common/transport.h"
 #include "server/client_handler.h"
+#include "server/db.h"
 #include "server/session.h"
+#include "server/storage.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -13,6 +17,16 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+
+#include <openssl/crypto.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+
+#define PCS_CERT_PATH       "certs/server.crt"
+#define PCS_KEY_PATH        "certs/server.key"
+#define PCS_STORAGE_DIR     "storage"
+#define PCS_MASTER_KEY_PATH "storage/master.key"
+#define PCS_DB_PATH         "storage/pcs.db"
 
 static pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
 static volatile sig_atomic_t g_running = 1;
@@ -105,9 +119,45 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    ServerState server;
+    memset(&server, 0, sizeof(server));
+    snprintf(server.storage_dir, sizeof(server.storage_dir), "%s", PCS_STORAGE_DIR);
+    snprintf(server.db_path, sizeof(server.db_path), "%s", PCS_DB_PATH);
+
+    server.ssl_ctx = tls_create_server_ctx(PCS_CERT_PATH, PCS_KEY_PATH);
+    if (server.ssl_ctx == NULL) {
+        fprintf(stderr,
+                "Eroare incarcare TLS (%s, %s). Rulati 'make certs' mai intai.\n",
+                PCS_CERT_PATH, PCS_KEY_PATH);
+        ERR_print_errors_fp(stderr);
+        return 1;
+    }
+
+    if (storage_init(server.storage_dir) != 0) {
+        fprintf(stderr, "Eroare initializare storage in '%s'\n", server.storage_dir);
+        SSL_CTX_free(server.ssl_ctx);
+        return 1;
+    }
+
+    if (crypto_load_or_create_key(PCS_MASTER_KEY_PATH, server.master_key) != 0) {
+        fprintf(stderr, "Eroare incarcare/generare master key '%s'\n", PCS_MASTER_KEY_PATH);
+        SSL_CTX_free(server.ssl_ctx);
+        return 1;
+    }
+
+    if (db_init(server.db_path) != 0) {
+        fprintf(stderr, "Eroare initializare baza de date '%s'\n", server.db_path);
+        OPENSSL_cleanse(server.master_key, sizeof(server.master_key));
+        SSL_CTX_free(server.ssl_ctx);
+        return 1;
+    }
+
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
         perror("socket");
+        db_close();
+        OPENSSL_cleanse(server.master_key, sizeof(server.master_key));
+        SSL_CTX_free(server.ssl_ctx);
         return 1;
     }
 
@@ -115,6 +165,9 @@ int main(int argc, char *argv[])
     if (setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) != 0) {
         perror("setsockopt(SO_REUSEADDR)");
         close(listen_fd);
+        db_close();
+        OPENSSL_cleanse(server.master_key, sizeof(server.master_key));
+        SSL_CTX_free(server.ssl_ctx);
         return 1;
     }
 
@@ -127,16 +180,23 @@ int main(int argc, char *argv[])
     if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         perror("bind");
         close(listen_fd);
+        db_close();
+        OPENSSL_cleanse(server.master_key, sizeof(server.master_key));
+        SSL_CTX_free(server.ssl_ctx);
         return 1;
     }
 
     if (listen(listen_fd, 64) != 0) {
         perror("listen");
         close(listen_fd);
+        db_close();
+        OPENSSL_cleanse(server.master_key, sizeof(server.master_key));
+        SSL_CTX_free(server.ssl_ctx);
         return 1;
     }
 
-    server_log("PCSP v1 server asculta pe portul %u", (unsigned)port);
+    server_log("PCSP v1 server (TLS) asculta pe portul %u (db=%s, storage=%s)",
+               (unsigned)port, server.db_path, server.storage_dir);
 
     unsigned long next_client_id = 0;
 
@@ -166,7 +226,9 @@ int main(int argc, char *argv[])
             continue;
         }
 
-        ctx->fd = client_fd;
+        ctx->conn.fd = client_fd;
+        ctx->conn.ssl = NULL;
+        ctx->server = &server;
         if (inet_ntop(AF_INET, &client_addr.sin_addr, ctx->ip, sizeof(ctx->ip)) == NULL) {
             snprintf(ctx->ip, sizeof(ctx->ip), "unknown");
         }
@@ -178,7 +240,7 @@ int main(int argc, char *argv[])
         if (rc != 0) {
             server_log("pthread_create() esuat pentru client #%lu: %s",
                        ctx->client_id, strerror(rc));
-            close(ctx->fd);
+            close(ctx->conn.fd);
             free(ctx);
             continue;
         }
@@ -191,6 +253,10 @@ int main(int argc, char *argv[])
     }
 
     close(listen_fd);
+    session_clear_all();
+    db_close();
+    SSL_CTX_free(server.ssl_ctx);
+    OPENSSL_cleanse(server.master_key, sizeof(server.master_key));
     server_log("PCSP v1 server oprit curat.");
     return 0;
 }

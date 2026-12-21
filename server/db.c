@@ -332,6 +332,52 @@ int db_insert_file(const DbFile *file, uint32_t *out_file_id)
     return result;
 }
 
+int db_update_file_blocks(uint32_t file_id, uint32_t block_size,
+                          const char hash_b0[CRYPTO_SHA256_HEX],
+                          const char hash_b1[CRYPTO_SHA256_HEX],
+                          const char hash_b2[CRYPTO_SHA256_HEX],
+                          const char hash_bp[CRYPTO_SHA256_HEX])
+{
+    if (file_id == 0 || block_size == 0 ||
+        !hash_b0 || !hash_b1 || !hash_b2 || !hash_bp) {
+        return DB_ERR_INVALID;
+    }
+
+    pthread_mutex_lock(&g_db_mutex);
+    if (!g_db) {
+        pthread_mutex_unlock(&g_db_mutex);
+        return DB_ERR;
+    }
+
+    static const char *const kSql =
+        "UPDATE files "
+        "SET block_size = ?1, hash_b0 = ?2, hash_b1 = ?3, hash_b2 = ?4, hash_bp = ?5 "
+        "WHERE id = ?6;";
+
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(g_db, kSql, -1, &stmt, NULL) != SQLITE_OK) {
+        pthread_mutex_unlock(&g_db_mutex);
+        return DB_ERR;
+    }
+
+    sqlite3_bind_int64(stmt, 1, (sqlite3_int64)block_size);
+    sqlite3_bind_text(stmt, 2, hash_b0, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 3, hash_b1, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 4, hash_b2, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 5, hash_bp, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(stmt, 6, (sqlite3_int64)file_id);
+
+    int rc = sqlite3_step(stmt);
+    int result = DB_ERR;
+    if (rc == SQLITE_DONE) {
+        result = (sqlite3_changes(g_db) > 0) ? DB_OK : DB_ERR_NOT_FOUND;
+    }
+
+    sqlite3_finalize(stmt);
+    pthread_mutex_unlock(&g_db_mutex);
+    return result;
+}
+
 int db_get_file(uint32_t file_id, DbFile *out_file)
 {
     if (!out_file) {
