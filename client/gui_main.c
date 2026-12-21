@@ -440,9 +440,16 @@ static void *worker_thread_fn(void *arg_ptr)
                          "CONNECT -> STATUS_OK (0x0000): Conectat TLS la %.200s:%u",
                          arg->host, (unsigned)arg->port);
             } else {
+                char err_detail[512];
+                pthread_mutex_lock(&app->client.lock);
+                snprintf(err_detail, sizeof(err_detail), "%s",
+                         app->client.last_error);
+                pthread_mutex_unlock(&app->client.lock);
                 snprintf(res->info_msg, sizeof(res->info_msg),
-                         "CONNECT -> ERR_INTERNAL (0x0500): Nu s-a putut conecta TLS la %.200s:%u",
-                         arg->host, (unsigned)arg->port);
+                         "CONNECT -> ERR_INTERNAL (0x0500): %s",
+                         (err_detail[0] != '\0')
+                             ? err_detail
+                             : "Nu s-a putut conecta TLS la server");
             }
             break;
 

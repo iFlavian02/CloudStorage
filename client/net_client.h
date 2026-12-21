@@ -20,6 +20,7 @@ typedef struct {
     int             authenticated;
     char            username[64];
     char            token[65];
+    char            last_error[512];
     pthread_mutex_t lock;
 } PcsClient;
 

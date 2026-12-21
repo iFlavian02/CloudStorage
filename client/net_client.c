@@ -2,6 +2,7 @@
 #include "common/crypto.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <netdb.h>
 #include <signal.h>
@@ -14,7 +15,9 @@
 #include <unistd.h>
 
 #include <openssl/crypto.h>
+#include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <openssl/x509.h>
 
 #define PCS_CLIENT_CA_CERT   "certs/server.crt"
 #define PCS_MAX_UPLOAD_SIZE  (100ULL * 1024ULL * 1024ULL)
@@ -177,29 +180,55 @@ void pcs_client_destroy(PcsClient *client)
 
 int pcs_client_connect(PcsClient *client, const char *host, uint16_t port)
 {
-    if (client == NULL || host == NULL || host[0] == '\0' || port == 0) {
+    if (client == NULL) {
         return -1;
     }
+
+    pthread_mutex_lock(&client->lock);
+    client->last_error[0] = '\0';
+
+    if (host == NULL || host[0] == '\0' || port == 0) {
+        snprintf(client->last_error, sizeof(client->last_error),
+                 "Parametri invalizi (host/port)");
+        pthread_mutex_unlock(&client->lock);
+        return -1;
+    }
+
+    disconnect_locked(client);
 
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
 
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
+    hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
 
     struct addrinfo *res = NULL;
-    if (getaddrinfo(host, port_str, &hints, &res) != 0 || res == NULL) {
+    int gai_rc = getaddrinfo(host, port_str, &hints, &res);
+    if (gai_rc != 0 || res == NULL) {
+        snprintf(client->last_error, sizeof(client->last_error),
+                 "DNS esuat pentru '%.180s': %s", host, gai_strerror(gai_rc));
+        pthread_mutex_unlock(&client->lock);
         return -1;
     }
 
-    pthread_mutex_lock(&client->lock);
-    disconnect_locked(client);
-
     if (client->ssl_ctx == NULL) {
+        ERR_clear_error();
         client->ssl_ctx = tls_create_client_ctx(PCS_CLIENT_CA_CERT);
         if (client->ssl_ctx == NULL) {
+            if (access(PCS_CLIENT_CA_CERT, R_OK) != 0) {
+                snprintf(client->last_error, sizeof(client->last_error),
+                         "Certificat CA inaccesibil ('%s'): %s (ruleaza din directorul proiectului sau 'make certs')",
+                         PCS_CLIENT_CA_CERT, strerror(errno));
+            } else {
+                unsigned long e = ERR_get_error();
+                char err_buf[256];
+                ERR_error_string_n(e, err_buf, sizeof(err_buf));
+                snprintf(client->last_error, sizeof(client->last_error),
+                         "Eroare SSL_CTX ('%s'): %s",
+                         PCS_CLIENT_CA_CERT, err_buf);
+            }
             pthread_mutex_unlock(&client->lock);
             freeaddrinfo(res);
             return -1;
@@ -207,32 +236,75 @@ int pcs_client_connect(PcsClient *client, const char *host, uint16_t port)
     }
 
     int fd = -1;
+    int last_errno = 0;
     for (struct addrinfo *it = res; it != NULL; it = it->ai_next) {
         fd = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
         if (fd < 0) {
+            last_errno = errno;
             continue;
         }
         if (connect(fd, it->ai_addr, it->ai_addrlen) == 0) {
             break;
         }
+        last_errno = errno;
         close(fd);
         fd = -1;
     }
     freeaddrinfo(res);
 
     if (fd < 0) {
+        snprintf(client->last_error, sizeof(client->last_error),
+                 "TCP connect esuat spre %.180s:%u: %s",
+                 host, (unsigned)port,
+                 (last_errno != 0) ? strerror(last_errno) : "eroare necunoscuta");
         pthread_mutex_unlock(&client->lock);
         return -1;
     }
 
+    ERR_clear_error();
     SSL *ssl = SSL_new(client->ssl_ctx);
     if (ssl == NULL) {
+        snprintf(client->last_error, sizeof(client->last_error),
+                 "SSL_new() a esuat");
         close(fd);
         pthread_mutex_unlock(&client->lock);
         return -1;
     }
 
-    if (SSL_set_fd(ssl, fd) != 1 || SSL_connect(ssl) != 1) {
+    if (SSL_set_fd(ssl, fd) != 1) {
+        snprintf(client->last_error, sizeof(client->last_error),
+                 "SSL_set_fd() a esuat");
+        SSL_free(ssl);
+        close(fd);
+        pthread_mutex_unlock(&client->lock);
+        return -1;
+    }
+
+    int ssl_rc = SSL_connect(ssl);
+    if (ssl_rc != 1) {
+        int ssl_err = SSL_get_error(ssl, ssl_rc);
+        unsigned long err_code = ERR_get_error();
+        long verify_res = SSL_get_verify_result(ssl);
+
+        if (verify_res != X509_V_OK) {
+            snprintf(client->last_error, sizeof(client->last_error),
+                     "TLS verificare certificat esuata: %s",
+                     X509_verify_cert_error_string(verify_res));
+        } else if (err_code != 0) {
+            char err_buf[256];
+            ERR_error_string_n(err_code, err_buf, sizeof(err_buf));
+            snprintf(client->last_error, sizeof(client->last_error),
+                     "TLS handshake esuat: %s", err_buf);
+        } else if (ssl_err == SSL_ERROR_SYSCALL) {
+            snprintf(client->last_error, sizeof(client->last_error),
+                     "TLS handshake esuat (syscall): %s",
+                     (errno != 0) ? strerror(errno)
+                                  : "conexiune inchisa de server (posibil fara TLS)");
+        } else {
+            snprintf(client->last_error, sizeof(client->last_error),
+                     "TLS handshake esuat (SSL_error=%d)", ssl_err);
+        }
+
         SSL_free(ssl);
         close(fd);
         pthread_mutex_unlock(&client->lock);
@@ -242,6 +314,7 @@ int pcs_client_connect(PcsClient *client, const char *host, uint16_t port)
     client->conn.fd = fd;
     client->conn.ssl = ssl;
     client->connected = 1;
+    client->last_error[0] = '\0';
     pthread_mutex_unlock(&client->lock);
     return 0;
 }
