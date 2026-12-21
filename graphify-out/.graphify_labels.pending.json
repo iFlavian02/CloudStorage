@@ -2,8 +2,10 @@
   "0": "net_client.c",
   "1": "gui_main.c",
   "2": "protocol.c",
-  "3": "main.c",
+  "3": "db.c",
   "4": "Personal Cloud Storage — Prototip (Livrabil 2)",
+  "5": "storage.c",
+  "6": "protocol.h",
   "8": "test_server_concurrency.py",
   "9": "crypto.c",
   "11": "client_handler.c"
