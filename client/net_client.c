@@ -1,5 +1,8 @@
 #include "client/net_client.h"
+#include "common/crypto.h"
 
+#include <ctype.h>
+#include <inttypes.h>
 #include <netdb.h>
 #include <signal.h>
 #include <stdio.h>
@@ -9,6 +12,12 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#include <openssl/crypto.h>
+#include <openssl/ssl.h>
+
+#define PCS_CLIENT_CA_CERT   "certs/server.crt"
+#define PCS_MAX_UPLOAD_SIZE  (100ULL * 1024ULL * 1024ULL)
 
 static void init_resp(PcsResponse *resp, uint8_t opcode)
 {
@@ -32,16 +41,28 @@ static void set_resp_error(PcsResponse *resp, uint8_t opcode,
     }
 }
 
+static void normalize_hex_lower(char *s)
+{
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        s[i] = (char)tolower((unsigned char)s[i]);
+    }
+}
+
 static void disconnect_locked(PcsClient *client)
 {
-    if (client->sockfd >= 0) {
-        close(client->sockfd);
-        client->sockfd = -1;
+    if (client->conn.ssl != NULL) {
+        (void)SSL_shutdown(client->conn.ssl);
+        SSL_free(client->conn.ssl);
+        client->conn.ssl = NULL;
+    }
+    if (client->conn.fd >= 0) {
+        close(client->conn.fd);
+        client->conn.fd = -1;
     }
     client->connected = 0;
     client->authenticated = 0;
     memset(client->username, 0, sizeof(client->username));
-    memset(client->token, 0, sizeof(client->token));
+    OPENSSL_cleanse(client->token, sizeof(client->token));
 }
 
 static int send_and_recv_locked(PcsClient *client, uint8_t opcode,
@@ -51,24 +72,24 @@ static int send_and_recv_locked(PcsClient *client, uint8_t opcode,
 {
     init_resp(resp, opcode);
 
-    if (!client->connected || client->sockfd < 0) {
+    if (!client->connected || client->conn.fd < 0 || client->conn.ssl == NULL) {
         set_resp_error(resp, opcode, ERR_INTERNAL,
                        "Clientul nu este conectat la server");
         return -1;
     }
 
-    if (pcsp_send_frame(client->sockfd, opcode, STATUS_OK,
+    if (pcsp_send_frame(&client->conn, opcode, STATUS_OK,
                         req_payload, req_len) != 0) {
         disconnect_locked(client);
         set_resp_error(resp, opcode, ERR_INTERNAL,
-                       "Conexiune pierduta cu serverul");
+                       "Conexiune TLS pierduta cu serverul");
         return -1;
     }
 
-    if (pcsp_recv_frame(client->sockfd, out_hdr, resp_buf, resp_cap) != 0) {
+    if (pcsp_recv_frame(&client->conn, out_hdr, resp_buf, resp_cap) != 0) {
         disconnect_locked(client);
         set_resp_error(resp, opcode, ERR_INTERNAL,
-                       "Conexiune pierduta cu serverul");
+                       "Conexiune TLS pierduta cu serverul");
         return -1;
     }
 
@@ -126,7 +147,9 @@ int pcs_client_init(PcsClient *client)
     }
 
     memset(client, 0, sizeof(*client));
-    client->sockfd = -1;
+    client->conn.fd = -1;
+    client->conn.ssl = NULL;
+    client->ssl_ctx = NULL;
 
     if (pthread_mutex_init(&client->lock, NULL) != 0) {
         return -1;
@@ -142,7 +165,13 @@ void pcs_client_destroy(PcsClient *client)
     if (client == NULL) {
         return;
     }
-    pcs_client_disconnect(client);
+    pthread_mutex_lock(&client->lock);
+    disconnect_locked(client);
+    if (client->ssl_ctx != NULL) {
+        SSL_CTX_free(client->ssl_ctx);
+        client->ssl_ctx = NULL;
+    }
+    pthread_mutex_unlock(&client->lock);
     pthread_mutex_destroy(&client->lock);
 }
 
@@ -168,6 +197,15 @@ int pcs_client_connect(PcsClient *client, const char *host, uint16_t port)
     pthread_mutex_lock(&client->lock);
     disconnect_locked(client);
 
+    if (client->ssl_ctx == NULL) {
+        client->ssl_ctx = tls_create_client_ctx(PCS_CLIENT_CA_CERT);
+        if (client->ssl_ctx == NULL) {
+            pthread_mutex_unlock(&client->lock);
+            freeaddrinfo(res);
+            return -1;
+        }
+    }
+
     int fd = -1;
     for (struct addrinfo *it = res; it != NULL; it = it->ai_next) {
         fd = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
@@ -187,7 +225,22 @@ int pcs_client_connect(PcsClient *client, const char *host, uint16_t port)
         return -1;
     }
 
-    client->sockfd = fd;
+    SSL *ssl = SSL_new(client->ssl_ctx);
+    if (ssl == NULL) {
+        close(fd);
+        pthread_mutex_unlock(&client->lock);
+        return -1;
+    }
+
+    if (SSL_set_fd(ssl, fd) != 1 || SSL_connect(ssl) != 1) {
+        SSL_free(ssl);
+        close(fd);
+        pthread_mutex_unlock(&client->lock);
+        return -1;
+    }
+
+    client->conn.fd = fd;
+    client->conn.ssl = ssl;
     client->connected = 1;
     pthread_mutex_unlock(&client->lock);
     return 0;
@@ -231,6 +284,7 @@ int pcs_cmd_register(PcsClient *client, const char *username,
     size_t off = 0;
     if (pcsp_buf_put_str(req, &off, sizeof(req), username) != 0 ||
         pcsp_buf_put_str(req, &off, sizeof(req), password) != 0) {
+        OPENSSL_cleanse(req, sizeof(req));
         set_resp_error(resp, CMD_REGISTER, ERR_BAD_PARAMS,
                        "Credentiale prea lungi pentru CMD_REGISTER");
         return -1;
@@ -240,6 +294,7 @@ int pcs_cmd_register(PcsClient *client, const char *username,
     int rc = exchange_text_cmd_locked(client, CMD_REGISTER, req,
                                       (uint32_t)off, resp);
     pthread_mutex_unlock(&client->lock);
+    OPENSSL_cleanse(req, sizeof(req));
     return rc;
 }
 
@@ -259,6 +314,7 @@ int pcs_cmd_login(PcsClient *client, const char *username,
     size_t req_off = 0;
     if (pcsp_buf_put_str(req, &req_off, sizeof(req), username) != 0 ||
         pcsp_buf_put_str(req, &req_off, sizeof(req), password) != 0) {
+        OPENSSL_cleanse(req, sizeof(req));
         set_resp_error(resp, CMD_LOGIN, ERR_BAD_PARAMS,
                        "Credentiale prea lungi pentru CMD_LOGIN");
         return -1;
@@ -266,6 +322,7 @@ int pcs_cmd_login(PcsClient *client, const char *username,
 
     uint8_t *resp_buf = malloc(PCSP_MAX_PAYLOAD);
     if (resp_buf == NULL) {
+        OPENSSL_cleanse(req, sizeof(req));
         set_resp_error(resp, CMD_LOGIN, ERR_INTERNAL,
                        "Eroare alocare memorie");
         return -1;
@@ -276,6 +333,8 @@ int pcs_cmd_login(PcsClient *client, const char *username,
     memset(&hdr, 0, sizeof(hdr));
     int rc = send_and_recv_locked(client, CMD_LOGIN, req, (uint32_t)req_off,
                                   &hdr, resp_buf, PCSP_MAX_PAYLOAD, resp);
+    OPENSSL_cleanse(req, sizeof(req));
+
     if (rc == 0) {
         if (hdr.status == STATUS_OK) {
             char token_buf[65];
@@ -295,6 +354,7 @@ int pcs_cmd_login(PcsClient *client, const char *username,
                          "%s", username);
                 client->authenticated = 1;
             }
+            OPENSSL_cleanse(token_buf, sizeof(token_buf));
         } else {
             rc = parse_text_payload(resp_buf, hdr.payload_len, resp);
         }
@@ -323,16 +383,25 @@ int pcs_cmd_logout(PcsClient *client, PcsResponse *resp)
 
     int rc = exchange_text_cmd_locked(client, CMD_LOGOUT, req,
                                       (uint32_t)off, resp);
+    OPENSSL_cleanse(req, sizeof(req));
     if (rc == 0 && resp->status == STATUS_OK) {
-        /* Server closes the TCP connection right after sending logout ACK */
+        /* Server closes the TLS connection right after sending logout ACK */
         disconnect_locked(client);
     }
     pthread_mutex_unlock(&client->lock);
     return rc;
 }
 
-int pcs_cmd_list(PcsClient *client, const char *dir_path, PcsResponse *resp)
+int pcs_cmd_list(PcsClient *client, const char *dir_path,
+                 PcsFileEntry **out_entries, size_t *out_count,
+                 PcsResponse *resp)
 {
+    if (out_entries != NULL) {
+        *out_entries = NULL;
+    }
+    if (out_count != NULL) {
+        *out_count = 0;
+    }
     if (client == NULL || resp == NULL) {
         return -1;
     }
@@ -342,21 +411,105 @@ int pcs_cmd_list(PcsClient *client, const char *dir_path, PcsResponse *resp)
         return -1;
     }
 
+    uint8_t *resp_buf = malloc(PCSP_MAX_PAYLOAD);
+    if (resp_buf == NULL) {
+        set_resp_error(resp, CMD_LIST, ERR_INTERNAL, "Eroare alocare memorie");
+        return -1;
+    }
+
     pthread_mutex_lock(&client->lock);
     uint8_t req[512];
-    size_t off = 0;
-    if (pcsp_buf_put_str(req, &off, sizeof(req), client->token) != 0 ||
-        pcsp_buf_put_str(req, &off, sizeof(req), dir_path) != 0) {
+    size_t req_off = 0;
+    if (pcsp_buf_put_str(req, &req_off, sizeof(req), client->token) != 0 ||
+        pcsp_buf_put_str(req, &req_off, sizeof(req), dir_path) != 0) {
         pthread_mutex_unlock(&client->lock);
+        free(resp_buf);
         set_resp_error(resp, CMD_LIST, ERR_BAD_PARAMS,
                        "dir_path prea lung pentru CMD_LIST");
         return -1;
     }
 
-    int rc = exchange_text_cmd_locked(client, CMD_LIST, req,
-                                      (uint32_t)off, resp);
+    PcspHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    int rc = send_and_recv_locked(client, CMD_LIST, req, (uint32_t)req_off,
+                                  &hdr, resp_buf, PCSP_MAX_PAYLOAD, resp);
+    OPENSSL_cleanse(req, sizeof(req));
     pthread_mutex_unlock(&client->lock);
-    return rc;
+
+    if (rc != 0) {
+        free(resp_buf);
+        return -1;
+    }
+
+    if (hdr.status != STATUS_OK) {
+        rc = parse_text_payload(resp_buf, hdr.payload_len, resp);
+        free(resp_buf);
+        return rc;
+    }
+
+    size_t off = 0;
+    uint32_t count = 0;
+    if (pcsp_buf_get_u32(resp_buf, &off, hdr.payload_len, &count) != 0) {
+        free(resp_buf);
+        set_resp_error(resp, CMD_LIST, ERR_INTERNAL,
+                       "Raspuns CMD_LIST invalid de la server");
+        return -1;
+    }
+
+    PcsFileEntry *entries = NULL;
+    if (count > 0) {
+        entries = calloc(count, sizeof(*entries));
+        if (entries == NULL) {
+            free(resp_buf);
+            set_resp_error(resp, CMD_LIST, ERR_INTERNAL,
+                           "Eroare alocare lista fisiere");
+            return -1;
+        }
+    }
+
+    for (uint32_t i = 0; i < count; i++) {
+        if (pcsp_buf_get_u32(resp_buf, &off, hdr.payload_len,
+                             &entries[i].file_id) != 0 ||
+            pcsp_buf_get_str(resp_buf, &off, hdr.payload_len,
+                             entries[i].filename, sizeof(entries[i].filename)) != 0 ||
+            pcsp_buf_get_u64(resp_buf, &off, hdr.payload_len,
+                             &entries[i].size) != 0 ||
+            pcsp_buf_get_str(resp_buf, &off, hdr.payload_len,
+                             entries[i].owner, sizeof(entries[i].owner)) != 0 ||
+            pcsp_buf_get_u8(resp_buf, &off, hdr.payload_len,
+                            &entries[i].perm) != 0 ||
+            pcsp_buf_get_u8(resp_buf, &off, hdr.payload_len,
+                            &entries[i].healthy_blocks) != 0) {
+            free(entries);
+            free(resp_buf);
+            set_resp_error(resp, CMD_LIST, ERR_INTERNAL,
+                           "Intrare CMD_LIST trunchiata sau invalida");
+            return -1;
+        }
+    }
+
+    if (off != hdr.payload_len) {
+        free(entries);
+        free(resp_buf);
+        set_resp_error(resp, CMD_LIST, ERR_INTERNAL,
+                       "Bytes suplimentari in raspunsul CMD_LIST");
+        return -1;
+    }
+
+    free(resp_buf);
+
+    resp->extra_u32 = count;
+    snprintf(resp->message, sizeof(resp->message),
+             "Listare completa: %" PRIu32 " fisiere in '%.255s'",
+             count, dir_path);
+
+    if (out_entries != NULL && out_count != NULL) {
+        *out_entries = entries;
+        *out_count = (size_t)count;
+    } else {
+        free(entries);
+    }
+    return 0;
 }
 
 static int upload_init_locked(PcsClient *client, const char *filename,
@@ -386,6 +539,8 @@ static int upload_init_locked(PcsClient *client, const char *filename,
     int rc = send_and_recv_locked(client, CMD_UPLOAD_INIT, req,
                                   (uint32_t)req_off, &hdr, resp_buf,
                                   PCSP_MAX_PAYLOAD, resp);
+    OPENSSL_cleanse(req, sizeof(req));
+
     if (rc == 0) {
         if (hdr.status == STATUS_OK) {
             uint32_t transfer_id = 0;
@@ -414,26 +569,6 @@ static int upload_init_locked(PcsClient *client, const char *filename,
     }
 
     free(resp_buf);
-    return rc;
-}
-
-int pcs_cmd_upload_init(PcsClient *client, const char *filename,
-                        uint64_t file_size, const char *sha256,
-                        PcsResponse *resp)
-{
-    if (client == NULL || resp == NULL) {
-        return -1;
-    }
-    if (filename == NULL || sha256 == NULL) {
-        set_resp_error(resp, CMD_UPLOAD_INIT, ERR_BAD_PARAMS,
-                       "Parametri invalizi pentru CMD_UPLOAD_INIT");
-        return -1;
-    }
-
-    pthread_mutex_lock(&client->lock);
-    int rc = upload_init_locked(client, filename, file_size, sha256,
-                                resp, NULL);
-    pthread_mutex_unlock(&client->lock);
     return rc;
 }
 
@@ -475,21 +610,6 @@ static int upload_chunk_locked(PcsClient *client, uint32_t transfer_id,
     return rc;
 }
 
-int pcs_cmd_upload_chunk(PcsClient *client, uint32_t transfer_id,
-                         uint32_t chunk_idx, const uint8_t *data,
-                         uint32_t data_len, PcsResponse *resp)
-{
-    if (client == NULL || resp == NULL) {
-        return -1;
-    }
-
-    pthread_mutex_lock(&client->lock);
-    int rc = upload_chunk_locked(client, transfer_id, chunk_idx,
-                                 data, data_len, resp);
-    pthread_mutex_unlock(&client->lock);
-    return rc;
-}
-
 static int upload_finish_locked(PcsClient *client, uint32_t transfer_id,
                                 PcsResponse *resp)
 {
@@ -514,6 +634,8 @@ static int upload_finish_locked(PcsClient *client, uint32_t transfer_id,
     int rc = send_and_recv_locked(client, CMD_UPLOAD_FINISH, req,
                                   (uint32_t)req_off, &hdr, resp_buf,
                                   PCSP_MAX_PAYLOAD, resp);
+    OPENSSL_cleanse(req, sizeof(req));
+
     if (rc == 0) {
         if (hdr.status == STATUS_OK) {
             uint32_t file_id = 0;
@@ -539,120 +661,333 @@ static int upload_finish_locked(PcsClient *client, uint32_t transfer_id,
     return rc;
 }
 
-int pcs_cmd_upload_finish(PcsClient *client, uint32_t transfer_id,
-                          PcsResponse *resp)
+int pcs_upload_file(PcsClient *client, const char *local_path,
+                    PcsProgressCb progress_cb, void *user_data,
+                    PcsResponse *resp)
 {
     if (client == NULL || resp == NULL) {
         return -1;
     }
-
-    pthread_mutex_lock(&client->lock);
-    int rc = upload_finish_locked(client, transfer_id, resp);
-    pthread_mutex_unlock(&client->lock);
-    return rc;
-}
-
-int pcs_cmd_upload_demo(PcsClient *client, const char *filepath,
-                        PcsResponse *resp_init, PcsResponse *resp_chunk,
-                        PcsResponse *resp_finish)
-{
-    if (resp_init != NULL) {
-        memset(resp_init, 0, sizeof(*resp_init));
-    }
-    if (resp_chunk != NULL) {
-        memset(resp_chunk, 0, sizeof(*resp_chunk));
-    }
-    if (resp_finish != NULL) {
-        memset(resp_finish, 0, sizeof(*resp_finish));
-    }
-
-    if (client == NULL || filepath == NULL || filepath[0] == '\0') {
-        set_resp_error(resp_init, CMD_UPLOAD_INIT, ERR_BAD_PARAMS,
+    if (local_path == NULL || local_path[0] == '\0') {
+        set_resp_error(resp, CMD_UPLOAD_INIT, ERR_BAD_PARAMS,
                        "Cale fisier invalida");
         return -1;
     }
 
     struct stat st;
-    if (stat(filepath, &st) != 0 || !S_ISREG(st.st_mode)) {
-        set_resp_error(resp_init, CMD_UPLOAD_INIT, ERR_BAD_PARAMS,
+    if (stat(local_path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        set_resp_error(resp, CMD_UPLOAD_INIT, ERR_BAD_PARAMS,
                        "Fisier invalid sau inaccesibil");
         return -1;
     }
+    if (st.st_size <= 0 || (uint64_t)st.st_size > PCS_MAX_UPLOAD_SIZE) {
+        set_resp_error(resp, CMD_UPLOAD_INIT, ERR_BAD_PARAMS,
+                       "Dimensiune fisier invalida (permis: 1 byte .. 100 MB)");
+        return -1;
+    }
 
-    const char *slash = strrchr(filepath, '/');
-    const char *filename = (slash != NULL) ? (slash + 1) : filepath;
+    uint64_t total_size = (uint64_t)st.st_size;
+    const char *slash = strrchr(local_path, '/');
+    const char *filename = (slash != NULL) ? (slash + 1) : local_path;
+    if (filename[0] == '\0') {
+        set_resp_error(resp, CMD_UPLOAD_INIT, ERR_BAD_PARAMS,
+                       "Nume fisier invalid");
+        return -1;
+    }
+
+    char sha256_hex[CRYPTO_SHA256_HEX];
+    if (crypto_sha256_file(local_path, sha256_hex) != 0) {
+        set_resp_error(resp, CMD_UPLOAD_INIT, ERR_INTERNAL,
+                       "Eroare calcul SHA-256 pentru fisierul local");
+        return -1;
+    }
+
+    FILE *fp = fopen(local_path, "rb");
+    if (fp == NULL) {
+        set_resp_error(resp, CMD_UPLOAD_INIT, ERR_BAD_PARAMS,
+                       "Nu se poate deschide fisierul local");
+        return -1;
+    }
 
     uint8_t *chunk_buf = malloc(PCSP_CHUNK_SIZE);
     if (chunk_buf == NULL) {
-        set_resp_error(resp_init, CMD_UPLOAD_INIT, ERR_INTERNAL,
+        fclose(fp);
+        set_resp_error(resp, CMD_UPLOAD_INIT, ERR_INTERNAL,
                        "Eroare alocare memorie");
         return -1;
     }
 
-    FILE *fp = fopen(filepath, "rb");
-    if (fp == NULL) {
-        free(chunk_buf);
-        set_resp_error(resp_init, CMD_UPLOAD_INIT, ERR_BAD_PARAMS,
-                       "Nu se poate deschide fisierul");
-        return -1;
-    }
+    pthread_mutex_lock(&client->lock);
 
-    size_t bytes_read = fread(chunk_buf, 1, PCSP_CHUNK_SIZE, fp);
-    int read_err = ferror(fp);
-    fclose(fp);
-    if (read_err) {
-        free(chunk_buf);
-        set_resp_error(resp_init, CMD_UPLOAD_INIT, ERR_INTERNAL,
-                       "Eroare la citirea fisierului");
-        return -1;
-    }
-
-    /* TODO(phase-2): compute real SHA-256 of file */
-    static const char placeholder_sha256[65] =
-        "0000000000000000000000000000000000000000000000000000000000000000";
-
-    PcsResponse local_init;
-    PcsResponse local_chunk;
-    PcsResponse local_finish;
     uint32_t chunk_size = PCSP_CHUNK_SIZE;
+    PcsResponse init_resp;
+    int rc = upload_init_locked(client, filename, total_size, sha256_hex,
+                                &init_resp, &chunk_size);
+    if (rc != 0 || init_resp.status != STATUS_OK) {
+        *resp = init_resp;
+        pthread_mutex_unlock(&client->lock);
+        free(chunk_buf);
+        fclose(fp);
+        return -1;
+    }
+
+    uint32_t transfer_id = init_resp.extra_u32;
+    if (chunk_size == 0 || chunk_size > PCSP_CHUNK_SIZE) {
+        chunk_size = PCSP_CHUNK_SIZE;
+    }
+
+    if (progress_cb != NULL) {
+        progress_cb(0, total_size, user_data);
+    }
+
+    uint64_t sent = 0;
+    uint32_t chunk_idx = 0;
+    while (sent < total_size) {
+        size_t to_read = (size_t)chunk_size;
+        if (total_size - sent < (uint64_t)to_read) {
+            to_read = (size_t)(total_size - sent);
+        }
+
+        size_t n = fread(chunk_buf, 1, to_read, fp);
+        if (n == 0) {
+            set_resp_error(resp, CMD_UPLOAD_CHUNK, ERR_INTERNAL,
+                           "Eroare citire fisier local in timpul upload-ului");
+            pthread_mutex_unlock(&client->lock);
+            free(chunk_buf);
+            fclose(fp);
+            return -1;
+        }
+
+        PcsResponse chunk_resp;
+        rc = upload_chunk_locked(client, transfer_id, chunk_idx,
+                                 chunk_buf, (uint32_t)n, &chunk_resp);
+        if (rc != 0 || chunk_resp.status != STATUS_OK) {
+            *resp = chunk_resp;
+            pthread_mutex_unlock(&client->lock);
+            free(chunk_buf);
+            fclose(fp);
+            return -1;
+        }
+
+        sent += (uint64_t)n;
+        chunk_idx++;
+        if (progress_cb != NULL) {
+            progress_cb(sent, total_size, user_data);
+        }
+    }
+
+    fclose(fp);
+    free(chunk_buf);
+
+    rc = upload_finish_locked(client, transfer_id, resp);
+    pthread_mutex_unlock(&client->lock);
+    return (rc == 0 && resp->status == STATUS_OK) ? 0 : -1;
+}
+
+int pcs_download_file(PcsClient *client, uint32_t file_id,
+                      const char *save_path,
+                      PcsProgressCb progress_cb, void *user_data,
+                      PcsResponse *resp)
+{
+    if (client == NULL || resp == NULL) {
+        return -1;
+    }
+    if (file_id == 0) {
+        set_resp_error(resp, CMD_DOWNLOAD_INIT, ERR_BAD_PARAMS,
+                       "file_id trebuie sa fie mai mare decat 0");
+        return -1;
+    }
+    if (save_path == NULL || save_path[0] == '\0') {
+        set_resp_error(resp, CMD_DOWNLOAD_INIT, ERR_BAD_PARAMS,
+                       "Cale salvare invalida");
+        return -1;
+    }
+
+    uint8_t *resp_buf = malloc(PCSP_MAX_PAYLOAD);
+    uint8_t *chunk_data = malloc(PCSP_CHUNK_SIZE);
+    if (resp_buf == NULL || chunk_data == NULL) {
+        free(resp_buf);
+        free(chunk_data);
+        set_resp_error(resp, CMD_DOWNLOAD_INIT, ERR_INTERNAL,
+                       "Eroare alocare memorie");
+        return -1;
+    }
 
     pthread_mutex_lock(&client->lock);
 
-    int rc = upload_init_locked(client, filename, (uint64_t)st.st_size,
-                                placeholder_sha256, &local_init, &chunk_size);
-    if (resp_init != NULL) {
-        *resp_init = local_init;
-    }
-    if (rc != 0 || local_init.status != STATUS_OK) {
+    /* 1. CMD_DOWNLOAD_INIT */
+    uint8_t init_req[128];
+    size_t req_off = 0;
+    if (pcsp_buf_put_str(init_req, &req_off, sizeof(init_req), client->token) != 0 ||
+        pcsp_buf_put_u32(init_req, &req_off, sizeof(init_req), file_id) != 0) {
         pthread_mutex_unlock(&client->lock);
-        free(chunk_buf);
+        free(resp_buf);
+        free(chunk_data);
+        set_resp_error(resp, CMD_DOWNLOAD_INIT, ERR_INTERNAL,
+                       "Eroare serializare CMD_DOWNLOAD_INIT");
         return -1;
     }
 
-    uint32_t send_len = (uint32_t)bytes_read;
-    if (chunk_size > 0 && send_len > chunk_size) {
-        send_len = chunk_size;
-    }
-
-    rc = upload_chunk_locked(client, local_init.extra_u32, 0,
-                             chunk_buf, send_len, &local_chunk);
-    if (resp_chunk != NULL) {
-        *resp_chunk = local_chunk;
-    }
-    if (rc != 0 || local_chunk.status != STATUS_OK) {
+    PcspHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    int rc = send_and_recv_locked(client, CMD_DOWNLOAD_INIT, init_req,
+                                  (uint32_t)req_off, &hdr, resp_buf,
+                                  PCSP_MAX_PAYLOAD, resp);
+    OPENSSL_cleanse(init_req, sizeof(init_req));
+    if (rc != 0) {
         pthread_mutex_unlock(&client->lock);
-        free(chunk_buf);
+        free(resp_buf);
+        free(chunk_data);
+        return -1;
+    }
+    if (hdr.status != STATUS_OK) {
+        (void)parse_text_payload(resp_buf, hdr.payload_len, resp);
+        pthread_mutex_unlock(&client->lock);
+        free(resp_buf);
+        free(chunk_data);
         return -1;
     }
 
-    rc = upload_finish_locked(client, local_init.extra_u32, &local_finish);
-    if (resp_finish != NULL) {
-        *resp_finish = local_finish;
+    char remote_name[256];
+    uint64_t orig_size = 0;
+    uint32_t total_chunks = 0;
+    char expected_sha256[CRYPTO_SHA256_HEX];
+    size_t off = 0;
+
+    if (pcsp_buf_get_str(resp_buf, &off, hdr.payload_len,
+                         remote_name, sizeof(remote_name)) != 0 ||
+        pcsp_buf_get_u64(resp_buf, &off, hdr.payload_len, &orig_size) != 0 ||
+        pcsp_buf_get_u32(resp_buf, &off, hdr.payload_len, &total_chunks) != 0 ||
+        pcsp_buf_get_str(resp_buf, &off, hdr.payload_len,
+                         expected_sha256, sizeof(expected_sha256)) != 0 ||
+        off != hdr.payload_len || total_chunks == 0) {
+        pthread_mutex_unlock(&client->lock);
+        free(resp_buf);
+        free(chunk_data);
+        set_resp_error(resp, CMD_DOWNLOAD_INIT, ERR_INTERNAL,
+                       "Raspuns CMD_DOWNLOAD_INIT invalid de la server");
+        return -1;
+    }
+    normalize_hex_lower(expected_sha256);
+
+    /* 2. Open save_path and fetch all chunks */
+    FILE *fp = fopen(save_path, "wb");
+    if (fp == NULL) {
+        pthread_mutex_unlock(&client->lock);
+        free(resp_buf);
+        free(chunk_data);
+        set_resp_error(resp, CMD_DOWNLOAD_INIT, ERR_INTERNAL,
+                       "Nu se poate deschide fisierul destinatie pentru scriere");
+        return -1;
+    }
+
+    if (progress_cb != NULL) {
+        progress_cb(0, orig_size, user_data);
+    }
+
+    uint64_t received = 0;
+    for (uint32_t idx = 0; idx < total_chunks; idx++) {
+        uint8_t chunk_req[128];
+        size_t coff = 0;
+        if (pcsp_buf_put_str(chunk_req, &coff, sizeof(chunk_req), client->token) != 0 ||
+            pcsp_buf_put_u32(chunk_req, &coff, sizeof(chunk_req), file_id) != 0 ||
+            pcsp_buf_put_u32(chunk_req, &coff, sizeof(chunk_req), idx) != 0) {
+            fclose(fp);
+            unlink(save_path);
+            pthread_mutex_unlock(&client->lock);
+            free(resp_buf);
+            free(chunk_data);
+            set_resp_error(resp, CMD_DOWNLOAD_CHUNK, ERR_INTERNAL,
+                           "Eroare serializare CMD_DOWNLOAD_CHUNK");
+            return -1;
+        }
+
+        memset(&hdr, 0, sizeof(hdr));
+        rc = send_and_recv_locked(client, CMD_DOWNLOAD_CHUNK, chunk_req,
+                                  (uint32_t)coff, &hdr, resp_buf,
+                                  PCSP_MAX_PAYLOAD, resp);
+        OPENSSL_cleanse(chunk_req, sizeof(chunk_req));
+        if (rc != 0) {
+            fclose(fp);
+            unlink(save_path);
+            pthread_mutex_unlock(&client->lock);
+            free(resp_buf);
+            free(chunk_data);
+            return -1;
+        }
+        if (hdr.status != STATUS_OK) {
+            (void)parse_text_payload(resp_buf, hdr.payload_len, resp);
+            fclose(fp);
+            unlink(save_path);
+            pthread_mutex_unlock(&client->lock);
+            free(resp_buf);
+            free(chunk_data);
+            return -1;
+        }
+
+        uint32_t got_idx = 0;
+        uint32_t data_len = 0;
+        size_t roff = 0;
+        if (pcsp_buf_get_u32(resp_buf, &roff, hdr.payload_len, &got_idx) != 0 ||
+            pcsp_buf_get_bytes(resp_buf, &roff, hdr.payload_len,
+                               chunk_data, PCSP_CHUNK_SIZE, &data_len) != 0 ||
+            roff != hdr.payload_len || got_idx != idx) {
+            fclose(fp);
+            unlink(save_path);
+            pthread_mutex_unlock(&client->lock);
+            free(resp_buf);
+            free(chunk_data);
+            set_resp_error(resp, CMD_DOWNLOAD_CHUNK, ERR_INTERNAL,
+                           "Raspuns CMD_DOWNLOAD_CHUNK invalid de la server");
+            return -1;
+        }
+
+        if (data_len > 0 && fwrite(chunk_data, 1, data_len, fp) != data_len) {
+            fclose(fp);
+            unlink(save_path);
+            pthread_mutex_unlock(&client->lock);
+            free(resp_buf);
+            free(chunk_data);
+            set_resp_error(resp, CMD_DOWNLOAD_CHUNK, ERR_INTERNAL,
+                           "Eroare scriere fisier descarcat pe disc");
+            return -1;
+        }
+
+        received += (uint64_t)data_len;
+        if (progress_cb != NULL) {
+            progress_cb(received, orig_size, user_data);
+        }
     }
 
     pthread_mutex_unlock(&client->lock);
-    free(chunk_buf);
-    return (rc == 0 && local_finish.status == STATUS_OK) ? 0 : -1;
+    free(resp_buf);
+    free(chunk_data);
+
+    if (fclose(fp) != 0) {
+        unlink(save_path);
+        set_resp_error(resp, CMD_DOWNLOAD_CHUNK, ERR_INTERNAL,
+                       "Eroare inchidere fisier descarcat");
+        return -1;
+    }
+
+    /* 3. Verify downloaded size & SHA-256 */
+    char actual_sha256[CRYPTO_SHA256_HEX];
+    if (received != orig_size ||
+        crypto_sha256_file(save_path, actual_sha256) != 0 ||
+        strcmp(actual_sha256, expected_sha256) != 0) {
+        unlink(save_path);
+        set_resp_error(resp, CMD_DOWNLOAD_CHUNK, ERR_INTEGRITY_FAILED,
+                       "Integritate esuata: SHA-256 fisier descarcat nu corespunde");
+        return -1;
+    }
+
+    init_resp(resp, CMD_DOWNLOAD_CHUNK);
+    resp->status = STATUS_OK;
+    resp->extra_u32 = file_id;
+    snprintf(resp->message, sizeof(resp->message),
+             "Descarcare completa: '%.200s' (%" PRIu64 " B) -> '%.400s' (SHA-256 OK)",
+             remote_name, orig_size, save_path);
+    return 0;
 }
 
 static int file_id_cmd_locked(PcsClient *client, uint8_t opcode,
@@ -667,43 +1002,8 @@ static int file_id_cmd_locked(PcsClient *client, uint8_t opcode,
         return -1;
     }
 
-    return exchange_text_cmd_locked(client, opcode, req, (uint32_t)off, resp);
-}
-
-int pcs_cmd_download_init(PcsClient *client, uint32_t file_id,
-                          PcsResponse *resp)
-{
-    if (client == NULL || resp == NULL) {
-        return -1;
-    }
-    pthread_mutex_lock(&client->lock);
-    int rc = file_id_cmd_locked(client, CMD_DOWNLOAD_INIT, file_id, resp);
-    pthread_mutex_unlock(&client->lock);
-    return rc;
-}
-
-int pcs_cmd_download_chunk(PcsClient *client, uint32_t file_id,
-                           uint32_t chunk_idx, PcsResponse *resp)
-{
-    if (client == NULL || resp == NULL) {
-        return -1;
-    }
-
-    pthread_mutex_lock(&client->lock);
-    uint8_t req[128];
-    size_t off = 0;
-    if (pcsp_buf_put_str(req, &off, sizeof(req), client->token) != 0 ||
-        pcsp_buf_put_u32(req, &off, sizeof(req), file_id) != 0 ||
-        pcsp_buf_put_u32(req, &off, sizeof(req), chunk_idx) != 0) {
-        pthread_mutex_unlock(&client->lock);
-        set_resp_error(resp, CMD_DOWNLOAD_CHUNK, ERR_INTERNAL,
-                       "Eroare serializare CMD_DOWNLOAD_CHUNK");
-        return -1;
-    }
-
-    int rc = exchange_text_cmd_locked(client, CMD_DOWNLOAD_CHUNK, req,
-                                      (uint32_t)off, resp);
-    pthread_mutex_unlock(&client->lock);
+    int rc = exchange_text_cmd_locked(client, opcode, req, (uint32_t)off, resp);
+    OPENSSL_cleanse(req, sizeof(req));
     return rc;
 }
 
@@ -745,6 +1045,7 @@ int pcs_cmd_share(PcsClient *client, uint32_t file_id, const char *target_user,
 
     int rc = exchange_text_cmd_locked(client, CMD_SHARE, req,
                                       (uint32_t)off, resp);
+    OPENSSL_cleanse(req, sizeof(req));
     pthread_mutex_unlock(&client->lock);
     return rc;
 }
@@ -775,6 +1076,7 @@ int pcs_cmd_unshare(PcsClient *client, uint32_t file_id,
 
     int rc = exchange_text_cmd_locked(client, CMD_UNSHARE, req,
                                       (uint32_t)off, resp);
+    OPENSSL_cleanse(req, sizeof(req));
     pthread_mutex_unlock(&client->lock);
     return rc;
 }

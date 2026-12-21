@@ -3,18 +3,20 @@
 
 #include <gtk/gtk.h>
 #include <inttypes.h>
+#include <openssl/crypto.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
 
 enum {
     COL_FILE_ID = 0,
     COL_FILENAME,
     COL_SIZE,
-    COL_STATUS,
+    COL_OWNER,
+    COL_PERM,
+    COL_REDUNDANCY,
     NUM_FILE_COLS
 };
 
@@ -25,7 +27,7 @@ typedef enum {
     TASK_LOGIN,
     TASK_LOGOUT,
     TASK_LIST,
-    TASK_UPLOAD_DEMO,
+    TASK_UPLOAD,
     TASK_DOWNLOAD,
     TASK_DELETE,
     TASK_SHARE,
@@ -40,6 +42,7 @@ typedef struct {
     pthread_cond_t workers_done_cond;
     int active_workers;
     int shutting_down;
+    int transfer_active;
 
     GtkWidget *window;
     GtkWidget *stack;
@@ -58,7 +61,19 @@ typedef struct {
     GtkWidget *tree_view;
     GtkWidget *spin_file_id;
 
-    /* Protocol console */
+    /* Transfer / dashboard action buttons (disabled during active transfers) */
+    GtkWidget *btn_list;
+    GtkWidget *btn_logout;
+    GtkWidget *btn_upload;
+    GtkWidget *btn_download;
+    GtkWidget *btn_delete;
+    GtkWidget *btn_share;
+    GtkWidget *btn_unshare;
+    GtkWidget *btn_info;
+    GtkWidget *btn_recover;
+
+    /* Progress bar & protocol console */
+    GtkWidget *progress_bar;
     GtkTextBuffer *log_buffer;
     GtkWidget *log_view;
     GtkTextMark *log_end_mark;
@@ -82,16 +97,29 @@ typedef struct {
     AppState *app;
     TaskKind kind;
     int op_rc;
-    int step_count;
-    PcsResponse steps[3];
-    uint32_t target_file_id;
-    char uploaded_name[256];
-    uint64_t uploaded_size;
+    PcsResponse resp;
+    PcsFileEntry *list_entries;
+    size_t list_count;
     int client_connected;
     int client_authenticated;
     char client_username[64];
     char info_msg[1024];
 } TaskResult;
+
+typedef struct {
+    AppState *app;
+    int is_upload;
+    uint64_t done_bytes;
+    uint64_t total_bytes;
+} ProgressUpdate;
+
+typedef struct {
+    AppState *app;
+    int is_upload;
+} ProgressCtx;
+
+static void launch_task(AppState *app, TaskArg *arg);
+static TaskArg *alloc_task(AppState *app, TaskKind kind);
 
 static void format_size(uint64_t bytes, char *out, size_t cap)
 {
@@ -102,6 +130,27 @@ static void format_size(uint64_t bytes, char *out, size_t cap)
     } else {
         snprintf(out, cap, "%.2f MB", (double)bytes / (1024.0 * 1024.0));
     }
+}
+
+static const char *perm_to_label(uint8_t perm)
+{
+    switch (perm) {
+    case PCS_PERM_OWNER: return "Owner";
+    case PCS_PERM_RW:    return "RW";
+    case PCS_PERM_READ:  return "R";
+    default:             return "-";
+    }
+}
+
+static const char *redundancy_to_label(uint8_t healthy_blocks)
+{
+    if (healthy_blocks >= 4) {
+        return "4/4 OK";
+    }
+    if (healthy_blocks == 3) {
+        return "3/4 Degraded";
+    }
+    return "Corrupt";
 }
 
 static void console_append(AppState *app, const char *tag_name, const char *line)
@@ -155,9 +204,11 @@ static void update_status_labels(AppState *app, int connected,
                                  int authenticated, const char *username)
 {
     if (connected) {
-        gtk_label_set_text(GTK_LABEL(app->lbl_conn_status), "Status: Conectat");
+        gtk_label_set_text(GTK_LABEL(app->lbl_conn_status),
+                           "Status: Conectat (TLS)");
     } else {
-        gtk_label_set_text(GTK_LABEL(app->lbl_conn_status), "Status: Deconectat");
+        gtk_label_set_text(GTK_LABEL(app->lbl_conn_status),
+                           "Status: Deconectat");
     }
 
     if (authenticated && username[0] != '\0') {
@@ -169,39 +220,127 @@ static void update_status_labels(AppState *app, int connected,
     }
 }
 
-static void update_table_row_status(AppState *app, uint32_t file_id,
-                                    const char *new_status)
+static void set_transfer_buttons_sensitive(AppState *app, gboolean sensitive)
 {
-    GtkTreeModel *model = GTK_TREE_MODEL(app->file_store);
-    GtkTreeIter iter;
-    gboolean valid = gtk_tree_model_get_iter_first(model, &iter);
-
-    while (valid) {
-        guint row_id = 0;
-        gtk_tree_model_get(model, &iter, COL_FILE_ID, &row_id, -1);
-        if ((uint32_t)row_id == file_id) {
-            gtk_list_store_set(app->file_store, &iter,
-                               COL_STATUS, new_status, -1);
+    GtkWidget *btns[] = {
+        app->btn_list,
+        app->btn_logout,
+        app->btn_upload,
+        app->btn_download,
+        app->btn_delete,
+        app->btn_share,
+        app->btn_unshare,
+        app->btn_info,
+        app->btn_recover
+    };
+    for (size_t i = 0; i < sizeof(btns) / sizeof(btns[0]); i++) {
+        if (btns[i] != NULL) {
+            gtk_widget_set_sensitive(btns[i], sensitive);
         }
-        valid = gtk_tree_model_iter_next(model, &iter);
     }
 }
 
-static void append_table_row(AppState *app, uint32_t file_id,
-                             const char *filename, uint64_t size_bytes,
-                             const char *status)
+static void populate_file_table(AppState *app, const PcsFileEntry *entries,
+                                size_t count)
 {
-    char size_str[64];
-    format_size(size_bytes, size_str, sizeof(size_str));
+    gtk_list_store_clear(app->file_store);
+    for (size_t i = 0; i < count; i++) {
+        char size_str[64];
+        format_size(entries[i].size, size_str, sizeof(size_str));
 
-    GtkTreeIter iter;
-    gtk_list_store_append(app->file_store, &iter);
-    gtk_list_store_set(app->file_store, &iter,
-                       COL_FILE_ID, (guint)file_id,
-                       COL_FILENAME, filename,
-                       COL_SIZE, size_str,
-                       COL_STATUS, status,
-                       -1);
+        GtkTreeIter iter;
+        gtk_list_store_append(app->file_store, &iter);
+        gtk_list_store_set(app->file_store, &iter,
+                           COL_FILE_ID, (guint)entries[i].file_id,
+                           COL_FILENAME, entries[i].filename,
+                           COL_SIZE, size_str,
+                           COL_OWNER, entries[i].owner,
+                           COL_PERM, perm_to_label(entries[i].perm),
+                           COL_REDUNDANCY,
+                           redundancy_to_label(entries[i].healthy_blocks),
+                           -1);
+    }
+}
+
+static void trigger_list_refresh(AppState *app)
+{
+    const char *dir = gtk_entry_get_text(GTK_ENTRY(app->entry_dir_path));
+    if (dir == NULL || dir[0] == '\0') {
+        dir = "/";
+    }
+
+    TaskArg *arg = alloc_task(app, TASK_LIST);
+    if (arg == NULL) {
+        return;
+    }
+    snprintf(arg->dir_path, sizeof(arg->dir_path), "%s", dir);
+    launch_task(app, arg);
+}
+
+static gboolean on_progress_update(gpointer data)
+{
+    ProgressUpdate *upd = (ProgressUpdate *)data;
+    AppState *app = upd->app;
+
+    pthread_mutex_lock(&app->state_lock);
+    int shutting_down = app->shutting_down;
+    pthread_mutex_unlock(&app->state_lock);
+
+    if (!shutting_down && app->progress_bar != NULL) {
+        gdouble frac = 0.0;
+        if (upd->total_bytes > 0) {
+            frac = (gdouble)upd->done_bytes / (gdouble)upd->total_bytes;
+            if (frac < 0.0) {
+                frac = 0.0;
+            } else if (frac > 1.0) {
+                frac = 1.0;
+            }
+        } else {
+            frac = 1.0;
+        }
+
+        char done_str[32];
+        char total_str[32];
+        format_size(upd->done_bytes, done_str, sizeof(done_str));
+        format_size(upd->total_bytes, total_str, sizeof(total_str));
+
+        char label[128];
+        snprintf(label, sizeof(label), "%s: %s / %s (%.0f%%)",
+                 upd->is_upload ? "Upload" : "Download",
+                 done_str, total_str, frac * 100.0);
+
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app->progress_bar), frac);
+        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app->progress_bar), label);
+    }
+
+    free(upd);
+    return G_SOURCE_REMOVE;
+}
+
+static void worker_progress_cb(uint64_t done_bytes, uint64_t total_bytes,
+                               void *user_data)
+{
+    ProgressCtx *pctx = (ProgressCtx *)user_data;
+    if (pctx == NULL || pctx->app == NULL) {
+        return;
+    }
+
+    pthread_mutex_lock(&pctx->app->state_lock);
+    int shutting_down = pctx->app->shutting_down;
+    pthread_mutex_unlock(&pctx->app->state_lock);
+    if (shutting_down) {
+        return;
+    }
+
+    ProgressUpdate *upd = calloc(1, sizeof(*upd));
+    if (upd == NULL) {
+        return;
+    }
+    upd->app = pctx->app;
+    upd->is_upload = pctx->is_upload;
+    upd->done_bytes = done_bytes;
+    upd->total_bytes = total_bytes;
+    g_idle_add(on_progress_update, upd);
 }
 
 static gboolean on_task_complete(gpointer data)
@@ -214,25 +353,42 @@ static gboolean on_task_complete(gpointer data)
     pthread_mutex_unlock(&app->state_lock);
 
     if (shutting_down) {
+        free(res->list_entries);
         free(res);
         return G_SOURCE_REMOVE;
+    }
+
+    if (res->kind == TASK_UPLOAD || res->kind == TASK_DOWNLOAD) {
+        app->transfer_active = 0;
+        set_transfer_buttons_sensitive(app, TRUE);
+
+        if (res->op_rc == 0 && res->resp.status == STATUS_OK) {
+            gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app->progress_bar),
+                                          1.0);
+            gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app->progress_bar),
+                                      (res->kind == TASK_UPLOAD)
+                                          ? "Upload complet (100%)"
+                                          : "Download complet (100%)");
+        } else {
+            gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app->progress_bar),
+                                          0.0);
+            gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app->progress_bar),
+                                      "Transfer esuat");
+        }
     }
 
     if (res->kind == TASK_CONNECT) {
         const char *tag = (res->op_rc == 0) ? "ok" : "err";
         console_append(app, tag, res->info_msg);
-    } else {
-        for (int i = 0; i < res->step_count; i++) {
-            if (res->steps[i].req_opcode != 0 || res->steps[i].message[0] != '\0') {
-                console_log_response(app, &res->steps[i]);
-            }
-        }
+    } else if (res->resp.req_opcode != 0 || res->resp.message[0] != '\0') {
+        console_log_response(app, &res->resp);
     }
 
     update_status_labels(app, res->client_connected,
                          res->client_authenticated, res->client_username);
 
     if (!res->client_connected || !res->client_authenticated) {
+        gtk_list_store_clear(app->file_store);
         const char *cur_page =
             gtk_stack_get_visible_child_name(GTK_STACK(app->stack));
         if (cur_page != NULL && strcmp(cur_page, "dashboard") == 0) {
@@ -240,27 +396,28 @@ static gboolean on_task_complete(gpointer data)
         }
     }
 
-    if (res->kind == TASK_LOGIN && res->step_count > 0 &&
-        res->steps[0].status == STATUS_OK && res->client_authenticated) {
+    if (res->kind == TASK_LOGIN && res->resp.status == STATUS_OK &&
+        res->client_authenticated) {
         gtk_stack_set_visible_child_name(GTK_STACK(app->stack), "dashboard");
-    } else if (res->kind == TASK_LOGOUT && res->step_count > 0 &&
-               res->steps[0].status == STATUS_OK) {
+        trigger_list_refresh(app);
+    } else if (res->kind == TASK_LOGOUT && res->resp.status == STATUS_OK) {
+        gtk_list_store_clear(app->file_store);
         gtk_stack_set_visible_child_name(GTK_STACK(app->stack), "login");
-    } else if (res->kind == TASK_UPLOAD_DEMO && res->step_count == 3 &&
-               res->steps[2].status == STATUS_OK) {
-        uint32_t new_id = res->steps[2].extra_u32;
-        append_table_row(app, new_id, res->uploaded_name,
-                         res->uploaded_size, "Uploaded");
-        gtk_spin_button_set_value(GTK_SPIN_BUTTON(app->spin_file_id),
-                                  (gdouble)new_id);
-    } else if (res->kind == TASK_DELETE && res->step_count > 0 &&
-               res->steps[0].status == STATUS_OK) {
-        update_table_row_status(app, res->target_file_id, "Deleted");
-    } else if (res->kind == TASK_RECOVER && res->step_count > 0 &&
-               res->steps[0].status == STATUS_OK) {
-        update_table_row_status(app, res->target_file_id, "Recovered");
+    } else if (res->kind == TASK_LIST && res->resp.status == STATUS_OK) {
+        populate_file_table(app, res->list_entries, res->list_count);
+    } else if (res->kind == TASK_UPLOAD && res->resp.status == STATUS_OK) {
+        if (res->resp.extra_u32 > 0) {
+            gtk_spin_button_set_value(GTK_SPIN_BUTTON(app->spin_file_id),
+                                      (gdouble)res->resp.extra_u32);
+        }
+        trigger_list_refresh(app);
+    } else if ((res->kind == TASK_DELETE || res->kind == TASK_SHARE ||
+                res->kind == TASK_UNSHARE || res->kind == TASK_RECOVER) &&
+               res->resp.status == STATUS_OK) {
+        trigger_list_refresh(app);
     }
 
+    free(res->list_entries);
     free(res);
     return G_SOURCE_REMOVE;
 }
@@ -274,115 +431,88 @@ static void *worker_thread_fn(void *arg_ptr)
     if (res != NULL) {
         res->app = app;
         res->kind = arg->kind;
-        res->target_file_id = arg->file_id;
 
         switch (arg->kind) {
         case TASK_CONNECT:
             res->op_rc = pcs_client_connect(&app->client, arg->host, arg->port);
             if (res->op_rc == 0) {
                 snprintf(res->info_msg, sizeof(res->info_msg),
-                         "CONNECT -> STATUS_OK (0x0000): Conectat la %.200s:%u",
+                         "CONNECT -> STATUS_OK (0x0000): Conectat TLS la %.200s:%u",
                          arg->host, (unsigned)arg->port);
             } else {
                 snprintf(res->info_msg, sizeof(res->info_msg),
-                         "CONNECT -> ERR_INTERNAL (0x0500): Nu s-a putut conecta la %.200s:%u",
+                         "CONNECT -> ERR_INTERNAL (0x0500): Nu s-a putut conecta TLS la %.200s:%u",
                          arg->host, (unsigned)arg->port);
             }
             break;
 
         case TASK_PING:
-            res->step_count = 1;
-            res->op_rc = pcs_cmd_ping(&app->client, &res->steps[0]);
+            res->op_rc = pcs_cmd_ping(&app->client, &res->resp);
             break;
 
         case TASK_REGISTER:
-            res->step_count = 1;
             res->op_rc = pcs_cmd_register(&app->client, arg->username,
-                                          arg->password, &res->steps[0]);
+                                          arg->password, &res->resp);
+            OPENSSL_cleanse(arg->password, sizeof(arg->password));
             break;
 
         case TASK_LOGIN:
-            res->step_count = 1;
             res->op_rc = pcs_cmd_login(&app->client, arg->username,
-                                       arg->password, &res->steps[0]);
+                                       arg->password, &res->resp);
+            OPENSSL_cleanse(arg->password, sizeof(arg->password));
             break;
 
         case TASK_LOGOUT:
-            res->step_count = 1;
-            res->op_rc = pcs_cmd_logout(&app->client, &res->steps[0]);
+            res->op_rc = pcs_cmd_logout(&app->client, &res->resp);
             break;
 
         case TASK_LIST:
-            res->step_count = 1;
             res->op_rc = pcs_cmd_list(&app->client, arg->dir_path,
-                                      &res->steps[0]);
+                                      &res->list_entries, &res->list_count,
+                                      &res->resp);
             break;
 
-        case TASK_UPLOAD_DEMO: {
-            struct stat st;
-            if (stat(arg->filepath, &st) == 0) {
-                res->uploaded_size = (uint64_t)st.st_size;
-            }
-            const char *slash = strrchr(arg->filepath, '/');
-            const char *base = (slash != NULL) ? (slash + 1) : arg->filepath;
-            snprintf(res->uploaded_name, sizeof(res->uploaded_name), "%.255s", base);
-
-            res->op_rc = pcs_cmd_upload_demo(&app->client, arg->filepath,
-                                             &res->steps[0], &res->steps[1],
-                                             &res->steps[2]);
-            res->step_count = 0;
-            for (int i = 0; i < 3; i++) {
-                if (res->steps[i].req_opcode != 0 ||
-                    res->steps[i].message[0] != '\0') {
-                    res->step_count = i + 1;
-                }
-            }
-            if (res->step_count == 0) {
-                res->step_count = 1;
-            }
+        case TASK_UPLOAD: {
+            ProgressCtx pctx = { .app = app, .is_upload = 1 };
+            res->op_rc = pcs_upload_file(&app->client, arg->filepath,
+                                         worker_progress_cb, &pctx,
+                                         &res->resp);
             break;
         }
 
-        case TASK_DOWNLOAD:
-            res->step_count = 1;
-            res->op_rc = pcs_cmd_download_init(&app->client, arg->file_id,
-                                               &res->steps[0]);
-            if (res->op_rc == 0 && res->steps[0].status == STATUS_OK) {
-                res->step_count = 2;
-                res->op_rc = pcs_cmd_download_chunk(&app->client, arg->file_id,
-                                                    0, &res->steps[1]);
-            }
+        case TASK_DOWNLOAD: {
+            ProgressCtx pctx = { .app = app, .is_upload = 0 };
+            res->op_rc = pcs_download_file(&app->client, arg->file_id,
+                                           arg->filepath,
+                                           worker_progress_cb, &pctx,
+                                           &res->resp);
             break;
+        }
 
         case TASK_DELETE:
-            res->step_count = 1;
             res->op_rc = pcs_cmd_delete(&app->client, arg->file_id,
-                                        &res->steps[0]);
+                                        &res->resp);
             break;
 
         case TASK_SHARE:
-            res->step_count = 1;
             res->op_rc = pcs_cmd_share(&app->client, arg->file_id,
                                        arg->target_user, arg->perm,
-                                       &res->steps[0]);
+                                       &res->resp);
             break;
 
         case TASK_UNSHARE:
-            res->step_count = 1;
             res->op_rc = pcs_cmd_unshare(&app->client, arg->file_id,
-                                         arg->target_user, &res->steps[0]);
+                                         arg->target_user, &res->resp);
             break;
 
         case TASK_FILE_INFO:
-            res->step_count = 1;
             res->op_rc = pcs_cmd_file_info(&app->client, arg->file_id,
-                                           &res->steps[0]);
+                                           &res->resp);
             break;
 
         case TASK_RECOVER:
-            res->step_count = 1;
             res->op_rc = pcs_cmd_recover(&app->client, arg->file_id,
-                                         &res->steps[0]);
+                                         &res->resp);
             break;
         }
 
@@ -394,6 +524,7 @@ static void *worker_thread_fn(void *arg_ptr)
         pthread_mutex_unlock(&app->client.lock);
     }
 
+    OPENSSL_cleanse(arg->password, sizeof(arg->password));
     free(arg);
 
     pthread_mutex_lock(&app->state_lock);
@@ -407,15 +538,21 @@ static void *worker_thread_fn(void *arg_ptr)
     }
     pthread_mutex_unlock(&app->state_lock);
 
-    free(res);
+    if (res != NULL) {
+        free(res->list_entries);
+        free(res);
+    }
     return NULL;
 }
 
 static void launch_task(AppState *app, TaskArg *arg)
 {
+    int is_transfer = (arg->kind == TASK_UPLOAD || arg->kind == TASK_DOWNLOAD);
+
     pthread_mutex_lock(&app->state_lock);
     if (app->shutting_down) {
         pthread_mutex_unlock(&app->state_lock);
+        OPENSSL_cleanse(arg->password, sizeof(arg->password));
         free(arg);
         return;
     }
@@ -431,7 +568,12 @@ static void launch_task(AppState *app, TaskArg *arg)
             pthread_cond_broadcast(&app->workers_done_cond);
         }
         pthread_mutex_unlock(&app->state_lock);
+        OPENSSL_cleanse(arg->password, sizeof(arg->password));
         free(arg);
+        if (is_transfer) {
+            app->transfer_active = 0;
+            set_transfer_buttons_sensitive(app, TRUE);
+        }
         console_append(app, "err",
                        "Eroare interna: pthread_create a esuat");
         return;
@@ -456,6 +598,47 @@ static uint32_t get_target_file_id(AppState *app)
     gint val = gtk_spin_button_get_value_as_int(
         GTK_SPIN_BUTTON(app->spin_file_id));
     return (val >= 0) ? (uint32_t)val : 0;
+}
+
+static int find_filename_for_id(AppState *app, uint32_t file_id,
+                                char *out_name, size_t cap)
+{
+    GtkTreeSelection *sel =
+        gtk_tree_view_get_selection(GTK_TREE_VIEW(app->tree_view));
+    GtkTreeModel *model = NULL;
+    GtkTreeIter iter;
+
+    if (gtk_tree_selection_get_selected(sel, &model, &iter)) {
+        guint row_id = 0;
+        gchar *fname = NULL;
+        gtk_tree_model_get(model, &iter,
+                           COL_FILE_ID, &row_id,
+                           COL_FILENAME, &fname, -1);
+        if ((uint32_t)row_id == file_id && fname != NULL && fname[0] != '\0') {
+            snprintf(out_name, cap, "%s", fname);
+            g_free(fname);
+            return 1;
+        }
+        g_free(fname);
+    }
+
+    model = GTK_TREE_MODEL(app->file_store);
+    gboolean valid = gtk_tree_model_get_iter_first(model, &iter);
+    while (valid) {
+        guint row_id = 0;
+        gchar *fname = NULL;
+        gtk_tree_model_get(model, &iter,
+                           COL_FILE_ID, &row_id,
+                           COL_FILENAME, &fname, -1);
+        if ((uint32_t)row_id == file_id && fname != NULL && fname[0] != '\0') {
+            snprintf(out_name, cap, "%s", fname);
+            g_free(fname);
+            return 1;
+        }
+        g_free(fname);
+        valid = gtk_tree_model_iter_next(model, &iter);
+    }
+    return 0;
 }
 
 static void on_connect_clicked(GtkButton *btn, gpointer data)
@@ -536,6 +719,9 @@ static void on_logout_clicked(GtkButton *btn, gpointer data)
 {
     (void)btn;
     AppState *app = (AppState *)data;
+    if (app->transfer_active) {
+        return;
+    }
     TaskArg *arg = alloc_task(app, TASK_LOGOUT);
     if (arg != NULL) {
         launch_task(app, arg);
@@ -546,20 +732,19 @@ static void on_list_clicked(GtkButton *btn, gpointer data)
 {
     (void)btn;
     AppState *app = (AppState *)data;
-    const char *dir = gtk_entry_get_text(GTK_ENTRY(app->entry_dir_path));
-
-    TaskArg *arg = alloc_task(app, TASK_LIST);
-    if (arg == NULL) {
+    if (app->transfer_active) {
         return;
     }
-    snprintf(arg->dir_path, sizeof(arg->dir_path), "%s", dir);
-    launch_task(app, arg);
+    trigger_list_refresh(app);
 }
 
 static void on_upload_clicked(GtkButton *btn, gpointer data)
 {
     (void)btn;
     AppState *app = (AppState *)data;
+    if (app->transfer_active) {
+        return;
+    }
 
     GtkWidget *dialog = gtk_file_chooser_dialog_new(
         "Alege fisier pentru Upload",
@@ -572,9 +757,15 @@ static void on_upload_clicked(GtkButton *btn, gpointer data)
     if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
         char *chosen = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
         if (chosen != NULL) {
-            TaskArg *arg = alloc_task(app, TASK_UPLOAD_DEMO);
+            TaskArg *arg = alloc_task(app, TASK_UPLOAD);
             if (arg != NULL) {
                 snprintf(arg->filepath, sizeof(arg->filepath), "%s", chosen);
+                app->transfer_active = 1;
+                set_transfer_buttons_sensitive(app, FALSE);
+                gtk_progress_bar_set_fraction(
+                    GTK_PROGRESS_BAR(app->progress_bar), 0.0);
+                gtk_progress_bar_set_text(
+                    GTK_PROGRESS_BAR(app->progress_bar), "Upload: pregatire...");
                 launch_task(app, arg);
             }
             g_free(chosen);
@@ -584,20 +775,78 @@ static void on_upload_clicked(GtkButton *btn, gpointer data)
     gtk_widget_destroy(dialog);
 }
 
+static void on_download_clicked(GtkButton *btn, gpointer data)
+{
+    (void)btn;
+    AppState *app = (AppState *)data;
+    if (app->transfer_active) {
+        return;
+    }
+
+    uint32_t file_id = get_target_file_id(app);
+    if (file_id == 0) {
+        console_append(app, "err",
+                       "CMD_DOWNLOAD_INIT -> ERR_BAD_PARAMS (0x0102): Selecteaza un File ID > 0");
+        return;
+    }
+
+    GtkWidget *dialog = gtk_file_chooser_dialog_new(
+        "Salveaza fisierul descarcat",
+        GTK_WINDOW(app->window),
+        GTK_FILE_CHOOSER_ACTION_SAVE,
+        "_Cancel", GTK_RESPONSE_CANCEL,
+        "_Save", GTK_RESPONSE_ACCEPT,
+        NULL);
+    gtk_file_chooser_set_do_overwrite_confirmation(
+        GTK_FILE_CHOOSER(dialog), TRUE);
+
+    char suggested_name[256];
+    if (find_filename_for_id(app, file_id, suggested_name,
+                             sizeof(suggested_name))) {
+        gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dialog),
+                                          suggested_name);
+    } else {
+        snprintf(suggested_name, sizeof(suggested_name),
+                 "file_%" PRIu32 ".bin", file_id);
+        gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dialog),
+                                          suggested_name);
+    }
+
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+        char *save_path =
+            gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
+        if (save_path != NULL) {
+            TaskArg *arg = alloc_task(app, TASK_DOWNLOAD);
+            if (arg != NULL) {
+                arg->file_id = file_id;
+                snprintf(arg->filepath, sizeof(arg->filepath), "%s", save_path);
+                app->transfer_active = 1;
+                set_transfer_buttons_sensitive(app, FALSE);
+                gtk_progress_bar_set_fraction(
+                    GTK_PROGRESS_BAR(app->progress_bar), 0.0);
+                gtk_progress_bar_set_text(
+                    GTK_PROGRESS_BAR(app->progress_bar),
+                    "Download: pregatire...");
+                launch_task(app, arg);
+            }
+            g_free(save_path);
+        }
+    }
+
+    gtk_widget_destroy(dialog);
+}
+
 static void launch_file_id_task(AppState *app, TaskKind kind)
 {
+    if (app->transfer_active) {
+        return;
+    }
     TaskArg *arg = alloc_task(app, kind);
     if (arg == NULL) {
         return;
     }
     arg->file_id = get_target_file_id(app);
     launch_task(app, arg);
-}
-
-static void on_download_clicked(GtkButton *btn, gpointer data)
-{
-    (void)btn;
-    launch_file_id_task((AppState *)data, TASK_DOWNLOAD);
 }
 
 static void on_delete_clicked(GtkButton *btn, gpointer data)
@@ -620,6 +869,10 @@ static void on_recover_clicked(GtkButton *btn, gpointer data)
 
 static void run_share_dialog(AppState *app, int is_share)
 {
+    if (app->transfer_active) {
+        return;
+    }
+
     uint32_t file_id = get_target_file_id(app);
     const char *title = is_share ? "Share File (CMD_SHARE)"
                                  : "Unshare File (CMD_UNSHARE)";
@@ -651,7 +904,7 @@ static void run_share_dialog(AppState *app, int is_share)
     GtkWidget *lbl_user = gtk_label_new("Target User:");
     gtk_widget_set_halign(lbl_user, GTK_ALIGN_START);
     GtkWidget *entry_target = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(entry_target), "ex: alice");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(entry_target), "ex: ion");
 
     gtk_grid_attach(GTK_GRID(grid), lbl_id_title, 0, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(grid), lbl_id_val, 1, 0, 1, 1);
@@ -747,7 +1000,7 @@ static GtkWidget *build_login_page(AppState *app)
     GtkWidget *title = gtk_label_new(NULL);
     gtk_label_set_markup(
         GTK_LABEL(title),
-        "<span size='large' weight='bold'>Personal Cloud Storage — Autentificare</span>");
+        "<span size='large' weight='bold'>Personal Cloud Storage — Autentificare (TLS)</span>");
     gtk_box_pack_start(GTK_BOX(outer), title, FALSE, FALSE, 4);
 
     GtkWidget *grid = gtk_grid_new();
@@ -763,7 +1016,7 @@ static GtkWidget *build_login_page(AppState *app)
     gtk_entry_set_text(GTK_ENTRY(app->entry_port), "8080");
 
     app->entry_user = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(app->entry_user), "ex: student_1");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(app->entry_user), "ex: ana");
 
     app->entry_pass = gtk_entry_new();
     gtk_entry_set_visibility(GTK_ENTRY(app->entry_pass), FALSE);
@@ -840,37 +1093,37 @@ static GtkWidget *build_dashboard_page(AppState *app)
     gtk_entry_set_text(GTK_ENTRY(app->entry_dir_path), "/");
     gtk_box_pack_start(GTK_BOX(top_bar), app->entry_dir_path, TRUE, TRUE, 0);
 
-    GtkWidget *btn_list = gtk_button_new_with_label("List Files");
+    app->btn_list = gtk_button_new_with_label("List Files");
     GtkWidget *btn_ping = gtk_button_new_with_label("Ping");
-    GtkWidget *btn_logout = gtk_button_new_with_label("Logout");
+    app->btn_logout = gtk_button_new_with_label("Logout");
 
-    g_signal_connect(btn_list, "clicked", G_CALLBACK(on_list_clicked), app);
+    g_signal_connect(app->btn_list, "clicked", G_CALLBACK(on_list_clicked), app);
     g_signal_connect(btn_ping, "clicked", G_CALLBACK(on_ping_clicked), app);
-    g_signal_connect(btn_logout, "clicked", G_CALLBACK(on_logout_clicked), app);
+    g_signal_connect(app->btn_logout, "clicked", G_CALLBACK(on_logout_clicked), app);
 
-    gtk_box_pack_start(GTK_BOX(top_bar), btn_list, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(top_bar), app->btn_list, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(top_bar), btn_ping, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(top_bar), btn_logout, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(top_bar), app->btn_logout, FALSE, FALSE, 0);
 
-    /* Central file table */
+    /* Central file table (no hardcoded demo rows) */
     app->file_store = gtk_list_store_new(NUM_FILE_COLS,
                                          G_TYPE_UINT,
                                          G_TYPE_STRING,
                                          G_TYPE_STRING,
+                                         G_TYPE_STRING,
+                                         G_TYPE_STRING,
                                          G_TYPE_STRING);
-
-    append_table_row(app, 1, "proiect_retele.pdf", 245760ULL, "Demo");
-    append_table_row(app, 2, "note_curs.txt", 4096ULL, "Demo");
-    append_table_row(app, 3, "backup_lab.tar.gz", 1048576ULL, "Demo");
 
     app->tree_view =
         gtk_tree_view_new_with_model(GTK_TREE_MODEL(app->file_store));
     g_object_unref(app->file_store);
 
-    add_text_column(GTK_TREE_VIEW(app->tree_view), "File ID", COL_FILE_ID);
-    add_text_column(GTK_TREE_VIEW(app->tree_view), "Filename", COL_FILENAME);
-    add_text_column(GTK_TREE_VIEW(app->tree_view), "Size", COL_SIZE);
-    add_text_column(GTK_TREE_VIEW(app->tree_view), "Status", COL_STATUS);
+    add_text_column(GTK_TREE_VIEW(app->tree_view), "ID", COL_FILE_ID);
+    add_text_column(GTK_TREE_VIEW(app->tree_view), "Nume fisier", COL_FILENAME);
+    add_text_column(GTK_TREE_VIEW(app->tree_view), "Dimensiune", COL_SIZE);
+    add_text_column(GTK_TREE_VIEW(app->tree_view), "Proprietar", COL_OWNER);
+    add_text_column(GTK_TREE_VIEW(app->tree_view), "Permisiuni", COL_PERM);
+    add_text_column(GTK_TREE_VIEW(app->tree_view), "Redundanta", COL_REDUNDANCY);
 
     GtkTreeSelection *sel =
         gtk_tree_view_get_selection(GTK_TREE_VIEW(app->tree_view));
@@ -898,29 +1151,29 @@ static GtkWidget *build_dashboard_page(AppState *app)
     gtk_spin_button_set_digits(GTK_SPIN_BUTTON(app->spin_file_id), 0);
     gtk_box_pack_start(GTK_BOX(action_bar), app->spin_file_id, FALSE, FALSE, 4);
 
-    GtkWidget *btn_upload = gtk_button_new_with_label("Upload File");
-    GtkWidget *btn_download = gtk_button_new_with_label("Download");
-    GtkWidget *btn_delete = gtk_button_new_with_label("Delete");
-    GtkWidget *btn_share = gtk_button_new_with_label("Share");
-    GtkWidget *btn_unshare = gtk_button_new_with_label("Unshare");
-    GtkWidget *btn_info = gtk_button_new_with_label("File Info");
-    GtkWidget *btn_recover = gtk_button_new_with_label("Recover (XOR)");
+    app->btn_upload = gtk_button_new_with_label("Upload File");
+    app->btn_download = gtk_button_new_with_label("Download");
+    app->btn_delete = gtk_button_new_with_label("Delete");
+    app->btn_share = gtk_button_new_with_label("Share");
+    app->btn_unshare = gtk_button_new_with_label("Unshare");
+    app->btn_info = gtk_button_new_with_label("File Info");
+    app->btn_recover = gtk_button_new_with_label("Recover (XOR)");
 
-    g_signal_connect(btn_upload, "clicked", G_CALLBACK(on_upload_clicked), app);
-    g_signal_connect(btn_download, "clicked", G_CALLBACK(on_download_clicked), app);
-    g_signal_connect(btn_delete, "clicked", G_CALLBACK(on_delete_clicked), app);
-    g_signal_connect(btn_share, "clicked", G_CALLBACK(on_share_clicked), app);
-    g_signal_connect(btn_unshare, "clicked", G_CALLBACK(on_unshare_clicked), app);
-    g_signal_connect(btn_info, "clicked", G_CALLBACK(on_file_info_clicked), app);
-    g_signal_connect(btn_recover, "clicked", G_CALLBACK(on_recover_clicked), app);
+    g_signal_connect(app->btn_upload, "clicked", G_CALLBACK(on_upload_clicked), app);
+    g_signal_connect(app->btn_download, "clicked", G_CALLBACK(on_download_clicked), app);
+    g_signal_connect(app->btn_delete, "clicked", G_CALLBACK(on_delete_clicked), app);
+    g_signal_connect(app->btn_share, "clicked", G_CALLBACK(on_share_clicked), app);
+    g_signal_connect(app->btn_unshare, "clicked", G_CALLBACK(on_unshare_clicked), app);
+    g_signal_connect(app->btn_info, "clicked", G_CALLBACK(on_file_info_clicked), app);
+    g_signal_connect(app->btn_recover, "clicked", G_CALLBACK(on_recover_clicked), app);
 
-    gtk_box_pack_start(GTK_BOX(action_bar), btn_upload, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(action_bar), btn_download, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(action_bar), btn_delete, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(action_bar), btn_share, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(action_bar), btn_unshare, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(action_bar), btn_info, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(action_bar), btn_recover, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(action_bar), app->btn_upload, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(action_bar), app->btn_download, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(action_bar), app->btn_delete, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(action_bar), app->btn_share, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(action_bar), app->btn_unshare, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(action_bar), app->btn_info, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(action_bar), app->btn_recover, FALSE, FALSE, 0);
 
     return vbox;
 }
@@ -928,6 +1181,14 @@ static GtkWidget *build_dashboard_page(AppState *app)
 static GtkWidget *build_console_pane(AppState *app)
 {
     GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+
+    /* Transfer progress bar directly above Protocol Console */
+    app->progress_bar = gtk_progress_bar_new();
+    gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(app->progress_bar), TRUE);
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app->progress_bar), 0.0);
+    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app->progress_bar),
+                              "Transfer: Inactiv");
+    gtk_box_pack_start(GTK_BOX(vbox), app->progress_bar, FALSE, FALSE, 2);
 
     GtkWidget *hdr_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_box_pack_start(GTK_BOX(vbox), hdr_box, FALSE, FALSE, 0);
@@ -1003,8 +1264,8 @@ int main(int argc, char *argv[])
 
     app.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(app.window),
-                         "Personal Cloud Storage — Client Prototip");
-    gtk_window_set_default_size(GTK_WINDOW(app.window), 960, 680);
+                         "Personal Cloud Storage — Client (TLS)");
+    gtk_window_set_default_size(GTK_WINDOW(app.window), 980, 680);
     gtk_container_set_border_width(GTK_CONTAINER(app.window), 8);
     g_signal_connect(app.window, "destroy",
                      G_CALLBACK(on_window_destroy), &app);
@@ -1013,7 +1274,7 @@ int main(int argc, char *argv[])
     gtk_container_add(GTK_CONTAINER(app.window), main_box);
 
     GtkWidget *paned = gtk_paned_new(GTK_ORIENTATION_VERTICAL);
-    gtk_paned_set_position(GTK_PANED(paned), 460);
+    gtk_paned_set_position(GTK_PANED(paned), 440);
     gtk_box_pack_start(GTK_BOX(main_box), paned, TRUE, TRUE, 0);
 
     app.stack = gtk_stack_new();
@@ -1029,7 +1290,7 @@ int main(int argc, char *argv[])
     gtk_paned_pack2(GTK_PANED(paned), console_pane, FALSE, FALSE);
 
     console_append(&app, "info",
-                   "Client pregatit. Introdu IP/Port si apasa Connect.");
+                   "Client TLS pregatit. Introdu IP/Port si apasa Connect.");
 
     gtk_widget_show_all(app.window);
     gtk_main();
