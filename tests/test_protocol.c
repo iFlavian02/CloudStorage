@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 static void test_names(void)
@@ -190,7 +191,7 @@ static void test_serialization_bounds(void)
 }
 
 typedef struct {
-    int fd;
+    PcspConn conn;
     uint8_t opcode;
     uint16_t status;
     const uint8_t *payload;
@@ -201,7 +202,7 @@ typedef struct {
 static void *send_frame_thread(void *arg)
 {
     SendThreadArgs *a = (SendThreadArgs *)arg;
-    a->rc = pcsp_send_frame(a->fd, a->opcode, a->status, a->payload, a->payload_len);
+    a->rc = pcsp_send_frame(&a->conn, a->opcode, a->status, a->payload, a->payload_len);
     return NULL;
 }
 
@@ -239,11 +240,14 @@ static void test_framing_socketpair(void)
     int fds[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
 
+    PcspConn c0 = { .fd = fds[0], .ssl = NULL };
+    PcspConn c1 = { .fd = fds[1], .ssl = NULL };
+
     /* 1. Empty payload (CMD_PING) */
-    assert(pcsp_send_frame(fds[0], CMD_PING, STATUS_OK, NULL, 0) == 0);
+    assert(pcsp_send_frame(&c0, CMD_PING, STATUS_OK, NULL, 0) == 0);
     PcspHeader hdr;
     uint8_t recv_buf[256];
-    assert(pcsp_recv_frame(fds[1], &hdr, recv_buf, sizeof(recv_buf)) == 0);
+    assert(pcsp_recv_frame(&c1, &hdr, recv_buf, sizeof(recv_buf)) == 0);
     assert(hdr.version == PCSP_VERSION);
     assert(hdr.opcode == CMD_PING);
     assert(hdr.status == STATUS_OK);
@@ -256,9 +260,9 @@ static void test_framing_socketpair(void)
     assert(pcsp_buf_put_u32(send_buf, &off, sizeof(send_buf), 42u) == 0);
     assert(pcsp_buf_put_u64(send_buf, &off, sizeof(send_buf), 1048576ULL) == 0);
 
-    assert(pcsp_send_frame(fds[0], CMD_UPLOAD_INIT, STATUS_OK,
+    assert(pcsp_send_frame(&c0, CMD_UPLOAD_INIT, STATUS_OK,
                            send_buf, (uint32_t)off) == 0);
-    assert(pcsp_recv_frame(fds[1], &hdr, recv_buf, sizeof(recv_buf)) == 0);
+    assert(pcsp_recv_frame(&c1, &hdr, recv_buf, sizeof(recv_buf)) == 0);
     assert(hdr.version == PCSP_VERSION);
     assert(hdr.opcode == CMD_UPLOAD_INIT);
     assert(hdr.status == STATUS_OK);
@@ -285,7 +289,7 @@ static void test_framing_socketpair(void)
     }
 
     SendThreadArgs sargs = {
-        .fd = fds[0],
+        .conn = c0,
         .opcode = CMD_UPLOAD_CHUNK,
         .status = STATUS_OK,
         .payload = big_in,
@@ -294,7 +298,7 @@ static void test_framing_socketpair(void)
     };
     pthread_t th;
     assert(pthread_create(&th, NULL, send_frame_thread, &sargs) == 0);
-    assert(pcsp_recv_frame(fds[1], &hdr, big_out, PCSP_MAX_PAYLOAD) == 0);
+    assert(pcsp_recv_frame(&c1, &hdr, big_out, PCSP_MAX_PAYLOAD) == 0);
     assert(pthread_join(th, NULL) == 0);
     assert(sargs.rc == 0);
     assert(hdr.opcode == CMD_UPLOAD_CHUNK);
@@ -321,7 +325,7 @@ static void test_framing_socketpair(void)
         .rc = -1
     };
     assert(pthread_create(&th, NULL, send_fragmented_thread, &fargs) == 0);
-    assert(pcsp_recv_frame(fds[1], &hdr, recv_buf, sizeof(recv_buf)) == 0);
+    assert(pcsp_recv_frame(&c1, &hdr, recv_buf, sizeof(recv_buf)) == 0);
     assert(pthread_join(th, NULL) == 0);
     assert(fargs.rc == 0);
     assert(hdr.version == PCSP_VERSION);
@@ -332,11 +336,11 @@ static void test_framing_socketpair(void)
 
     /* 5. Oversized payload rejection on send and recv */
     uint8_t dummy = 0;
-    assert(pcsp_send_frame(fds[0], CMD_PING, STATUS_OK, &dummy, PCSP_MAX_PAYLOAD + 1) == -1);
+    assert(pcsp_send_frame(&c0, CMD_PING, STATUS_OK, &dummy, PCSP_MAX_PAYLOAD + 1) == -1);
 
     /* payload_len > max_buf_len */
-    assert(pcsp_send_frame(fds[0], CMD_LIST, STATUS_OK, (const uint8_t *)"123456", 6) == 0);
-    assert(pcsp_recv_frame(fds[1], &hdr, recv_buf, 4) == -1);
+    assert(pcsp_send_frame(&c0, CMD_LIST, STATUS_OK, (const uint8_t *)"123456", 6) == 0);
+    assert(pcsp_recv_frame(&c1, &hdr, recv_buf, 4) == -1);
 
     /* Drain remaining 6 bytes from fds[1] before next test */
     uint8_t drain[6];
@@ -350,12 +354,12 @@ static void test_framing_socketpair(void)
     uint32_t over_len = htonl(PCSP_MAX_PAYLOAD + 1);
     memcpy(bad_hdr + 4, &over_len, 4);
     assert(pcsp_write_exact(fds[0], bad_hdr, PCSP_HEADER_SIZE) == 0);
-    assert(pcsp_recv_frame(fds[1], &hdr, recv_buf, sizeof(recv_buf)) == -1);
+    assert(pcsp_recv_frame(&c1, &hdr, recv_buf, sizeof(recv_buf)) == -1);
 
     /* 6. Non-v1 raw header decoded cleanly (version = 0x99, payload_len = 0) */
     uint8_t v99_hdr[PCSP_HEADER_SIZE] = {0x99, CMD_PING, 0, 0, 0, 0, 0, 0};
     assert(pcsp_write_exact(fds[0], v99_hdr, PCSP_HEADER_SIZE) == 0);
-    assert(pcsp_recv_frame(fds[1], &hdr, recv_buf, sizeof(recv_buf)) == 0);
+    assert(pcsp_recv_frame(&c1, &hdr, recv_buf, sizeof(recv_buf)) == 0);
     assert(hdr.version == 0x99);
     assert(hdr.opcode == CMD_PING);
     assert(hdr.payload_len == 0);
@@ -368,6 +372,7 @@ static void test_premature_eof(void)
 {
     int fds[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    PcspConn c1 = { .fd = fds[1], .ssl = NULL };
 
     /* Mid-header EOF */
     uint8_t partial_hdr[3] = {PCSP_VERSION, CMD_PING, 0};
@@ -376,11 +381,12 @@ static void test_premature_eof(void)
 
     PcspHeader hdr;
     uint8_t buf[32];
-    assert(pcsp_recv_frame(fds[1], &hdr, buf, sizeof(buf)) == -1);
+    assert(pcsp_recv_frame(&c1, &hdr, buf, sizeof(buf)) == -1);
     close(fds[1]);
 
     /* Mid-payload EOF */
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    c1.fd = fds[1];
     uint8_t hdr_and_part[PCSP_HEADER_SIZE + 2];
     hdr_and_part[0] = PCSP_VERSION;
     hdr_and_part[1] = CMD_LIST;
@@ -392,8 +398,92 @@ static void test_premature_eof(void)
     assert(pcsp_write_exact(fds[0], hdr_and_part, sizeof(hdr_and_part)) == 0);
     close(fds[0]);
 
-    assert(pcsp_recv_frame(fds[1], &hdr, buf, sizeof(buf)) == -1);
+    assert(pcsp_recv_frame(&c1, &hdr, buf, sizeof(buf)) == -1);
     close(fds[1]);
+}
+
+typedef struct {
+    SSL_CTX *ctx;
+    int fd;
+    int ok;
+} TlsServerArgs;
+
+static void *tls_server_thread(void *arg)
+{
+    TlsServerArgs *a = (TlsServerArgs *)arg;
+    a->ok = 0;
+
+    SSL *ssl = SSL_new(a->ctx);
+    if (ssl == NULL) {
+        return NULL;
+    }
+    SSL_set_fd(ssl, a->fd);
+    if (SSL_accept(ssl) != 1) {
+        SSL_free(ssl);
+        return NULL;
+    }
+
+    PcspConn conn = { .fd = a->fd, .ssl = ssl };
+    PcspHeader hdr;
+    uint8_t buf[128];
+    if (pcsp_recv_frame(&conn, &hdr, buf, sizeof(buf)) == 0 &&
+        hdr.opcode == CMD_PING && hdr.payload_len == 4 &&
+        memcmp(buf, "tls!", 4) == 0) {
+        if (pcsp_send_frame(&conn, RESP_GENERIC, STATUS_OK,
+                            (const uint8_t *)"pong", 4) == 0) {
+            a->ok = 1;
+        }
+    }
+
+    SSL_shutdown(ssl);
+    SSL_free(ssl);
+    return NULL;
+}
+
+static void test_framing_tls_socketpair(void)
+{
+    if (access("certs/server.crt", R_OK) != 0 || access("certs/server.key", R_OK) != 0) {
+        return;
+    }
+
+    SSL_CTX *srv_ctx = tls_create_server_ctx("certs/server.crt", "certs/server.key");
+    SSL_CTX *cli_ctx = tls_create_client_ctx("certs/server.crt");
+    assert(srv_ctx != NULL && cli_ctx != NULL);
+
+    int fds[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+
+    TlsServerArgs sargs = { .ctx = srv_ctx, .fd = fds[0], .ok = 0 };
+    pthread_t th;
+    assert(pthread_create(&th, NULL, tls_server_thread, &sargs) == 0);
+
+    SSL *cli_ssl = SSL_new(cli_ctx);
+    assert(cli_ssl != NULL);
+    SSL_set_fd(cli_ssl, fds[1]);
+    assert(SSL_connect(cli_ssl) == 1);
+
+    PcspConn cli_conn = { .fd = fds[1], .ssl = cli_ssl };
+    assert(pcsp_send_frame(&cli_conn, CMD_PING, STATUS_OK,
+                           (const uint8_t *)"tls!", 4) == 0);
+
+    PcspHeader hdr;
+    uint8_t buf[128];
+    assert(pcsp_recv_frame(&cli_conn, &hdr, buf, sizeof(buf)) == 0);
+    assert(hdr.opcode == RESP_GENERIC);
+    assert(hdr.status == STATUS_OK);
+    assert(hdr.payload_len == 4);
+    assert(memcmp(buf, "pong", 4) == 0);
+
+    SSL_shutdown(cli_ssl);
+    SSL_free(cli_ssl);
+
+    assert(pthread_join(th, NULL) == 0);
+    assert(sargs.ok == 1);
+
+    close(fds[0]);
+    close(fds[1]);
+    SSL_CTX_free(cli_ctx);
+    SSL_CTX_free(srv_ctx);
 }
 
 int main(void)
@@ -403,6 +493,7 @@ int main(void)
     test_serialization_bounds();
     test_framing_socketpair();
     test_premature_eof();
+    test_framing_tls_socketpair();
 
     printf("test_protocol: all PCSP v1 protocol unit tests passed.\n");
     return 0;

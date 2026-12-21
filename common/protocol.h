@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#include "common/transport.h"
+
 #define PCSP_VERSION       0x01
 #define PCSP_HEADER_SIZE   8
 #define PCSP_MAX_PAYLOAD   65536
@@ -54,12 +56,12 @@ typedef struct {
 const char *pcsp_opcode_name(uint8_t op);
 const char *pcsp_status_name(uint16_t st);
 
-/* Transport framing (trateaza citiri/scrieri partiale si EINTR) */
+/* Transport framing (trateaza citiri/scrieri partiale, EINTR si TLS) */
 int pcsp_read_exact(int fd, void *buf, size_t len);
 int pcsp_write_exact(int fd, const void *buf, size_t len);
-int pcsp_send_frame(int fd, uint8_t opcode, uint16_t status,
+int pcsp_send_frame(PcspConn *conn, uint8_t opcode, uint16_t status,
                     const uint8_t *payload, uint32_t payload_len);
-int pcsp_recv_frame(int fd, PcspHeader *hdr, uint8_t *payload_buf,
+int pcsp_recv_frame(PcspConn *conn, PcspHeader *hdr, uint8_t *payload_buf,
                     uint32_t max_buf_len);
 
 /* Serializare / deserializare campuri length-prefixed */

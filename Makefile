@@ -19,7 +19,16 @@ TEST_PROTOCOL_BIN := $(BUILD_DIR)/test_protocol
 TEST_CRYPTO_BIN   := $(BUILD_DIR)/test_crypto
 TEST_DB_BIN       := $(BUILD_DIR)/test_db
 TEST_STORAGE_BIN  := $(BUILD_DIR)/test_storage
-TEST_BINS         := $(TEST_PROTOCOL_BIN) $(TEST_CRYPTO_BIN) $(TEST_DB_BIN) $(TEST_STORAGE_BIN)
+TEST_BINS := $(TEST_PROTOCOL_BIN)
+ifneq ($(wildcard tests/test_crypto.c),)
+TEST_BINS += $(TEST_CRYPTO_BIN)
+endif
+ifneq ($(wildcard tests/test_db.c),)
+TEST_BINS += $(TEST_DB_BIN)
+endif
+ifneq ($(wildcard tests/test_storage.c),)
+TEST_BINS += $(TEST_STORAGE_BIN)
+endif
 
 COMMON_SRCS := $(wildcard common/*.c)
 SERVER_SRCS := $(COMMON_SRCS) $(wildcard server/*.c)
@@ -56,10 +65,7 @@ $(CERTS_DIR)/server.crt $(CERTS_DIR)/server.key:
 	@chmod 600 $(CERTS_DIR)/server.key
 
 test: $(TEST_BINS)
-	./$(TEST_PROTOCOL_BIN)
-	./$(TEST_CRYPTO_BIN)
-	./$(TEST_DB_BIN)
-	./$(TEST_STORAGE_BIN)
+	@for t in $(TEST_BINS); do ./$$t || exit 1; done
 
 $(SERVER_BIN): $(SERVER_OBJS)
 	@mkdir -p $(dir $@)

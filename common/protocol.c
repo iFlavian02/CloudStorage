@@ -1,9 +1,7 @@
 #include "common/protocol.h"
 
 #include <arpa/inet.h>
-#include <errno.h>
 #include <string.h>
-#include <unistd.h>
 
 const char *pcsp_opcode_name(uint8_t op)
 {
@@ -48,62 +46,21 @@ const char *pcsp_status_name(uint16_t st)
 
 int pcsp_read_exact(int fd, void *buf, size_t len)
 {
-    if (len == 0) {
-        return 0;
-    }
-    if (fd < 0 || buf == NULL) {
-        return -1;
-    }
-
-    uint8_t *p = (uint8_t *)buf;
-    size_t total = 0;
-    while (total < len) {
-        ssize_t n = read(fd, p + total, len - total);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -1;
-        }
-        if (n == 0) {
-            return -1;
-        }
-        total += (size_t)n;
-    }
-    return 0;
+    PcspConn conn = { .fd = fd, .ssl = NULL };
+    return pcsp_conn_read_exact(&conn, buf, len);
 }
 
 int pcsp_write_exact(int fd, const void *buf, size_t len)
 {
-    if (len == 0) {
-        return 0;
-    }
-    if (fd < 0 || buf == NULL) {
-        return -1;
-    }
-
-    const uint8_t *p = (const uint8_t *)buf;
-    size_t total = 0;
-    while (total < len) {
-        ssize_t n = write(fd, p + total, len - total);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -1;
-        }
-        if (n == 0) {
-            return -1;
-        }
-        total += (size_t)n;
-    }
-    return 0;
+    PcspConn conn = { .fd = fd, .ssl = NULL };
+    return pcsp_conn_write_exact(&conn, buf, len);
 }
 
-int pcsp_send_frame(int fd, uint8_t opcode, uint16_t status,
+int pcsp_send_frame(PcspConn *conn, uint8_t opcode, uint16_t status,
                     const uint8_t *payload, uint32_t payload_len)
 {
-    if (fd < 0 || payload_len > PCSP_MAX_PAYLOAD ||
+    if (conn == NULL || (conn->ssl == NULL && conn->fd < 0) ||
+        payload_len > PCSP_MAX_PAYLOAD ||
         (payload_len > 0 && payload == NULL)) {
         return -1;
     }
@@ -118,24 +75,24 @@ int pcsp_send_frame(int fd, uint8_t opcode, uint16_t status,
     uint32_t net_len = htonl(payload_len);
     memcpy(header_buf + 4, &net_len, 4);
 
-    if (pcsp_write_exact(fd, header_buf, PCSP_HEADER_SIZE) != 0) {
+    if (pcsp_conn_write_exact(conn, header_buf, PCSP_HEADER_SIZE) != 0) {
         return -1;
     }
-    if (payload_len > 0 && pcsp_write_exact(fd, payload, payload_len) != 0) {
+    if (payload_len > 0 && pcsp_conn_write_exact(conn, payload, payload_len) != 0) {
         return -1;
     }
     return 0;
 }
 
-int pcsp_recv_frame(int fd, PcspHeader *hdr, uint8_t *payload_buf,
+int pcsp_recv_frame(PcspConn *conn, PcspHeader *hdr, uint8_t *payload_buf,
                     uint32_t max_buf_len)
 {
-    if (fd < 0 || hdr == NULL) {
+    if (conn == NULL || (conn->ssl == NULL && conn->fd < 0) || hdr == NULL) {
         return -1;
     }
 
     uint8_t header_buf[PCSP_HEADER_SIZE];
-    if (pcsp_read_exact(fd, header_buf, PCSP_HEADER_SIZE) != 0) {
+    if (pcsp_conn_read_exact(conn, header_buf, PCSP_HEADER_SIZE) != 0) {
         return -1;
     }
 
@@ -157,7 +114,7 @@ int pcsp_recv_frame(int fd, PcspHeader *hdr, uint8_t *payload_buf,
         if (payload_buf == NULL) {
             return -1;
         }
-        if (pcsp_read_exact(fd, payload_buf, hdr->payload_len) != 0) {
+        if (pcsp_conn_read_exact(conn, payload_buf, hdr->payload_len) != 0) {
             return -1;
         }
     }
