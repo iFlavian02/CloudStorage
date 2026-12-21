@@ -1,0 +1,105 @@
+title Personal Cloud Storage (PCSP v1) - Arhitectura si Delegarea Worker-ilor
+
+actor Utilizator
+participant "GTK 3 UI Thread\n(gui_main.c)" as UI
+participant "Client Worker\n(pthread detached)" as CW
+participant "Net Client\n(PcsClient + lock)" as NC
+participant "Server Main\n(accept loop)" as SM
+participant "Server Worker #1\n(client_thread_fn)" as SW1
+participant "Server Worker #2\n(client_thread_fn)" as SW2
+
+== 1. Conectare TCP si Delegare Server Worker ==
+Utilizator->UI: Apasa "Connect" (127.0.0.1:8080)
+UI->CW: alloc_task(TASK_CONNECT) + launch_task()\n[state_lock: active_workers++]
+activate CW
+CW->NC: pcs_client_connect(host, port)
+activate NC
+NC->SM: TCP connect()
+SM->SW1: calloc(ClientContext) + pthread_create + pthread_detach
+activate SW1
+NC-->CW: rc = 0 (connected = 1)
+deactivate NC
+CW->UI: g_idle_add(on_task_complete, TaskResult)\n[state_lock: active_workers--]
+deactivate CW
+UI-->Utilizator: Consola: CONNECT -> STATUS_OK
+
+== 2. Scenariu Esec: CMD_LIST fara Autentificare ==
+Utilizator->UI: Apasa "Test CMD_LIST (fara Login)"
+UI->CW: launch_task(TASK_LIST)
+activate CW
+CW->NC: pcs_cmd_list("/") [lock client->lock]
+NC->SW1: Frame(v=0x01, CMD_LIST, "/")
+SW1->SW1: Verificare globala: !ctx->authenticated
+SW1-->NC: RESP_GENERIC(ERR_UNAUTHORIZED 0x0200, "Autentificare necesara")
+NC-->CW: resp.status = ERR_UNAUTHORIZED
+CW->UI: g_idle_add(on_task_complete)
+deactivate CW
+UI-->Utilizator: Consola (rosu): ERR_UNAUTHORIZED
+
+== 3. Login si Concurenta Multi-Client ==
+par Client #1 (UI) si Client #2 (paralel)
+  Utilizator->UI: Apasa "Login" (user_a, parola)
+  UI->CW: launch_task(TASK_LOGIN)
+  activate CW
+  CW->NC: pcs_cmd_login("user_a", ...)
+  NC->SW1: Frame(CMD_LOGIN)
+  SW1->SW1: Genereaza token 32 hex (/dev/urandom)\nauthenticated = 1
+  SW1-->NC: STATUS_OK [str token][str ack]
+  NC-->CW: Salveaza token in PcsClient
+  CW->UI: g_idle_add() -> comuta GtkStack pe "dashboard"
+  deactivate CW
+else Client #2 conectat simultan
+  SM->SW2: Client #2 connect -> pthread_detach(SW2)
+  activate SW2
+  SW2->SW2: Sesiune izolata in propriul ClientContext
+  deactivate SW2
+end
+
+== 4. Upload in 3 Etape (atomic sub client->lock) ==
+Utilizator->UI: Apasa "Upload File" (GtkFileChooserDialog)
+UI->CW: launch_task(TASK_UPLOAD_DEMO)
+activate CW
+CW->NC: pcs_cmd_upload_demo(filepath)
+activate NC
+note over NC: Mentine client->lock pe toate cele 3 cadre
+NC->SW1: CMD_UPLOAD_INIT(tok, name, size, sha256)
+SW1-->NC: STATUS_OK(transfer_id=1000, chunk_size=32768)
+NC->SW1: CMD_UPLOAD_CHUNK(tok, tid=1000, idx=0, bytes)
+SW1-->NC: STATUS_OK("ACK [CMD_UPLOAD_CHUNK]")
+NC->SW1: CMD_UPLOAD_FINISH(tok, tid=1000)
+SW1-->NC: STATUS_OK(file_id=1, "ACK [CMD_UPLOAD_FINISH]")
+deactivate NC
+CW->UI: g_idle_add() -> adauga rand in GtkTreeView
+deactivate CW
+
+== 5. Share: Esec (file_id=0) si Succes (RW) ==
+Utilizator->UI: Apasa "Share" cu file_id=0
+UI->CW: launch_task(TASK_SHARE, fid=0)
+activate CW
+CW->NC: pcs_cmd_share(fid=0, "user_b", R)
+NC->SW1: Frame(CMD_SHARE)
+SW1-->NC: ERR_BAD_PARAMS(0x0102, "file_id > 0")
+CW->UI: g_idle_add() -> Consola (rosu)
+deactivate CW
+
+Utilizator->UI: Apasa "Share" cu file_id=1, target="user_b", perm=RW
+UI->CW: launch_task(TASK_SHARE, fid=1)
+activate CW
+CW->NC: pcs_cmd_share(fid=1, "user_b", RW)
+NC->SW1: Frame(CMD_SHARE)
+SW1-->NC: STATUS_OK("ACK [CMD_SHARE]: perm=RW")
+CW->UI: g_idle_add() -> Consola (verde)
+deactivate CW
+
+== 6. Deconectare Curata (CMD_LOGOUT) ==
+Utilizator->UI: Apasa "Logout"
+UI->CW: launch_task(TASK_LOGOUT)
+activate CW
+CW->NC: pcs_cmd_logout(token)
+NC->SW1: Frame(CMD_LOGOUT, token)
+SW1-->NC: STATUS_OK("sesiune inchisa")
+SW1->SW1: free(buffers), close(fd), free(ctx)
+deactivate SW1
+NC->NC: disconnect_locked()
+CW->UI: g_idle_add() -> revine pe pagina "login"
+deactivate CW

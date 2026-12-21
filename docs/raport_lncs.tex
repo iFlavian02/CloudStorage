@@ -1,0 +1,350 @@
+\documentclass[runningheads]{llncs}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[romanian]{babel}
+\usepackage{combelow}
+\usepackage{newunicodechar}
+\newunicodechar{ș}{\cb{s}}
+\newunicodechar{ț}{\cb{t}}
+\newunicodechar{Ș}{\cb{S}}
+\newunicodechar{Ț}{\cb{T}}
+
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{amsmath}
+\usepackage{float}
+\usepackage[section]{placeins}
+\usepackage[table]{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{babel,arrows.meta,positioning,fit,backgrounds,shapes.geometric,calc,decorations.pathreplacing}
+\usepackage[hidelinks]{hyperref}
+
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+
+\begin{document}
+
+\title{Personal Cloud Storage: Arhitectură Client-Server Concurentă și Protocolul Binar PCSP v1}
+\titlerunning{Personal Cloud Storage --- Protocolul PCSP v1}
+
+\author{Ilie Flavian}
+\authorrunning{I. Flavian}
+\institute{Universitatea ,,Alexandru Ioan Cuza'' din Iași, Facultatea de Informatică \\
+\email{ilieflavian02@gmail.com}}
+
+\maketitle
+
+% ============================================================================
+\section{Introducere}
+% ============================================================================
+
+Partajarea de fișiere între dispozitive diferite sau între membrii unei familii este adesea incomodă, deoarece aplicațiile uzuale de mesagerie impun limite de dimensiune și nu oferă o organizare dedicată.
+
+Obiectivul proiectului \emph{Personal Cloud Storage} este realizarea unei aplicații client-server care să permită stocarea, organizarea și partajarea ușoară a fișierelor între utilizatori, urmărind trei direcții principale:
+\begin{itemize}
+    \item comunicare rapidă și fiabilă printr-un protocol binar propriu (\textbf{PCSP v1});
+    \item deservirea simultană (concurentă) a mai multor clienți;
+    \item validarea strictă a comenzilor și a integrității datelor transferate.
+\end{itemize}
+
+% ============================================================================
+\section{Tehnologii Aplicate}
+% ============================================================================
+
+\begin{itemize}
+    \item \textbf{C11 și POSIX Sockets} \cite{iso_c11,posix2017,stevens2003,beej}: aplicația este implementată în C11 folosind API-ul standard de socluri (\code{socket}, \code{bind}, \code{listen}, \code{accept}). Alegerea C11 oferă control direct asupra memoriei și a formatului binar al mesajelor, fără costul unui parser textual.
+    \item \textbf{TCP} \cite{rfc9293}: protocolul de transport ales în locul UDP, deoarece transferul de fișiere și comenzile de control necesită livrare fiabilă, în ordine și fără pierderi de pachete.
+    \item \textbf{POSIX Threads (\code{pthread})} \cite{posix2017}: asigură concurența --- serverul alocă un thread separat pentru fiecare client conectat, iar clientul execută operațiile de rețea pe thread-uri secundare pentru a nu bloca interfața.
+    \item \textbf{GTK 3} \cite{gtk3docs}: oferă interfața grafică a clientului (autentificare, listă de fișiere, butoane de acțiune și consolă de logare a mesajelor de protocol).
+\end{itemize}
+
+% ============================================================================
+\section{Structura Aplicației}
+% ============================================================================
+
+Aplicația urmează arhitectura \textbf{Client--Server} și este organizată în trei module distincte:
+
+\begin{itemize}
+    \item \textbf{Modulul comun (\code{common/})}: definește protocolul PCSP v1 și funcțiile de citire/scriere exactă pe fluxul TCP, asigurând transmiterea și recepția completă a fiecărui cadru.
+    \item \textbf{Serverul (\code{server/})}: deschide un soclu TCP și așteaptă conexiuni într-o buclă \code{accept()}. Pentru fiecare client nou, creează un thread detașat cu propria stare de sesiune (autentificat/neautentificat, token, transfer activ), astfel încât clienții nu se blochează între ei. Thread-ul validează cererile și trimite răspunsurile aferente.
+    \item \textbf{Clientul (\code{client/})}: separă interfața grafică (GTK~3) de rețea. La apăsarea unui buton, interfața pornește un thread \emph{worker} care trimite comanda prin TCP și așteaptă răspunsul serverului, actualizând apoi fereastra prin \code{g_idle_add()} fără a o bloca.
+\end{itemize}
+
+Arhitectura proceselor și mecanismul de concurență sunt ilustrate în Figura~\ref{fig:arch}, iar fluxul complet al unei sesiuni este prezentat în diagrama de secvență din Figura~\ref{fig:seq} (sursa pentru \emph{sequencediagram.org} se află în \code{docs/sequence_diagram.txt}).
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    node distance=5.5mm and 9mm,
+    box/.style={draw=blue!50!black, rounded corners=3pt, align=center, font=\scriptsize, fill=cyan!8, inner sep=4pt, minimum height=7mm},
+    mbox/.style={draw=blue!70!black, rounded corners=3pt, align=center, font=\scriptsize\bfseries, fill=blue!18, text=blue!90!black, inner sep=5pt},
+    sbox/.style={draw=teal!70!black, rounded corners=3pt, align=center, font=\scriptsize\bfseries, fill=teal!18, text=teal!90!black, inner sep=5pt},
+    swork/.style={draw=teal!60!black, rounded corners=3pt, align=center, font=\scriptsize, fill=green!10, inner sep=4pt, minimum height=7mm},
+    mtx/.style={draw=orange!80!black, dashed, rounded corners=3pt, align=center, font=\tiny, fill=orange!18, text=orange!90!black, inner sep=3pt},
+    arr/.style={-{Stealth[length=2mm]}, semithick, blue!70!black},
+    sarr/.style={-{Stealth[length=2mm]}, semithick, teal!70!black},
+    darr/.style={-{Stealth[length=2mm]}, semithick, dashed, orange!80!black}
+]
+% Client side
+\node[mbox] (ui) {GTK 3 Main Thread\\(\code{gui_main.c})};
+\node[box, below=of ui] (launch) {\code{alloc_task()} + \code{launch_task()}\\(\code{TaskArg}, \code{active_workers++})};
+\node[box, below=of launch] (cwork) {Client Worker Threads\\(\code{worker_thread_fn}, detached)};
+\node[box, below=of cwork] (net) {\code{net_client.c}\\(\code{PcsClient} + \code{client->lock})};
+\node[mtx, left=6mm of launch] (slock) {\code{state_lock} +\\\code{workers_done_cond}};
+\node[box, left=6mm of ui] (idle) {\code{g_idle_add()}\\(\code{on_task_complete})};
+
+\draw[arr] (ui) -- node[right, font=\tiny] {click} (launch);
+\draw[arr] (launch) -- node[right, font=\tiny] {\code{pthread_create}} (cwork);
+\draw[arr] (cwork) -- (net);
+\draw[darr] (cwork.west) -| node[pos=0.25, below, font=\tiny] {\code{TaskResult}} (idle.south);
+\draw[arr] (idle) -- (ui);
+\draw[darr] (launch) -- (slock);
+\draw[darr] (cwork.west) -- ++(-4mm,0) |- (slock.south);
+
+\begin{scope}[on background layer]
+\node[draw=blue!55, rounded corners=4pt, fill=blue!4, fit=(ui)(launch)(cwork)(net)(slock)(idle), inner sep=6pt, label={[font=\scriptsize\bfseries, text=blue!75!black]above:Proces Client (\code{pcs_client})}] (cgrp) {};
+\end{scope}
+
+% Server side
+\node[sbox, right=28mm of ui] (smain) {Server Main Thread\\(\code{accept()} loop, \code{g_running})};
+\node[swork, below=of smain] (sw1) {Server Worker \#1\\(\code{client_thread_fn})\\(\code{ClientContext} + buffere)};
+\node[swork, below=of sw1] (sw2) {Server Worker \#N\\(\code{client_thread_fn})\\(\code{ClientContext} + buffere)};
+\node[mtx, below=of sw2] (smtx) {\code{g_log_mutex} (\code{server_log})\\\code{g_id_mutex} (\code{transfer/file_id})};
+
+\draw[sarr] (smain) -- node[right, font=\tiny] {\code{pthread_create + detach}} (sw1);
+\draw[darr] (smain.east) -- ++(5mm,0) |- (sw2.east);
+\draw[darr] (sw1.east) -- ++(3mm,0) |- (smtx.east);
+\draw[darr] (sw2) -- (smtx);
+
+\begin{scope}[on background layer]
+\node[draw=teal!60!black, rounded corners=4pt, fill=teal!5, fit=(smain)(sw1)(sw2)(smtx), inner sep=6pt, label={[font=\scriptsize\bfseries, text=teal!70!black]above:Proces Server (\code{pcs_server})}] (sgrp) {};
+\end{scope}
+
+% Network link
+\draw[arr, <->, thick, red!75!black] (net.east) -- ++(12mm,0) |- node[pos=0.25, right, font=\scriptsize\bfseries, align=center, fill=red!8, draw=red!60!black, rounded corners=2pt, inner sep=2.5pt, text=red!80!black] {TCP Stream\\PCSP v1\\(cadre binare)} (sw1.west);
+\end{tikzpicture}%
+}
+\caption{Arhitectura aplicației și delegarea thread-urilor \emph{worker} în client și server.}
+\label{fig:arch}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    font=\footnotesize,
+    lifeline/.style={draw, rounded corners=3pt, align=center, minimum width=2.15cm, minimum height=8mm, font=\scriptsize\bfseries},
+    phase/.style={font=\scriptsize\bfseries, fill=gray!14, draw=gray!55, rounded corners=2pt, inner sep=2pt, text=gray!85!black},
+    lbl/.style={above=1pt, font=\scriptsize, fill=white, inner sep=1pt},
+    msg/.style={-{Stealth[length=2mm]}, semithick, blue!70!black},
+    rmsg/.style={-{Stealth[length=2mm]}, semithick, dashed, orange!80!black}
+]
+\node[lifeline, fill=blue!16, draw=blue!65!black, text=blue!90!black] (ui) at (0,0) {GTK 3 UI\\(\code{gui_main})};
+\node[lifeline, fill=cyan!16, draw=cyan!65!black, text=cyan!90!black] (cw) at (2.7,0) {Client Worker\\(\code{pthread})};
+\node[lifeline, fill=violet!14, draw=violet!60!black, text=violet!90!black] (nc) at (5.4,0) {\code{net_client}\\(\code{lock})};
+\node[lifeline, fill=teal!16, draw=teal!65!black, text=teal!90!black] (sm) at (8.1,0) {Server Main\\(\code{accept})};
+\node[lifeline, fill=green!16, draw=green!55!black, text=green!70!black] (sw) at (10.8,0) {Server Worker\\(\code{pthread})};
+
+\foreach \x in {0,2.7,5.4,8.1,10.8} {
+    \draw[gray!50, densely dashed] (\x,-0.5) -- (\x,-12.9);
+}
+
+% Phase 1
+\node[phase, anchor=west] at (-1.05,-0.9) {1. Conectare};
+\draw[msg] (0,-1.45) -- node[lbl] {\code{launch_task(CONNECT)}} (2.7,-1.45);
+\draw[msg] (2.7,-2.0) -- node[lbl] {\code{pcs_client_connect()}} (5.4,-2.0);
+\draw[msg] (5.4,-2.55) -- node[lbl] {TCP \code{connect()}} (8.1,-2.55);
+\draw[msg] (8.1,-3.1) -- node[lbl] {\code{ClientContext} + detach} (10.8,-3.1);
+\draw[rmsg] (2.7,-3.65) -- node[lbl] {\code{g_idle_add(OK)}} (0,-3.65);
+
+% Phase 2
+\node[phase, anchor=west] at (-1.05,-4.2) {2. Comandă fără Login};
+\draw[msg] (0,-4.75) -- node[lbl] {\code{launch_task(LIST)}} (2.7,-4.75);
+\draw[msg] (2.7,-5.3) -- node[lbl] {\code{CMD_LIST} (neautentificat)} (10.8,-5.3);
+\draw[rmsg] (10.8,-5.85) -- node[lbl] {\code{ERR_UNAUTHORIZED (0x0200)}} (2.7,-5.85);
+\draw[rmsg] (2.7,-6.4) -- node[lbl] {\code{g_idle_add(ERR)}} (0,-6.4);
+
+% Phase 3
+\node[phase, anchor=west] at (-1.05,-6.95) {3. Autentificare};
+\draw[msg] (0,-7.5) -- node[lbl] {\code{launch_task(LOGIN)}} (2.7,-7.5);
+\draw[msg] (2.7,-8.05) -- node[lbl] {\code{CMD_LOGIN(user, pass)}} (10.8,-8.05);
+\draw[rmsg] (10.8,-8.6) -- node[lbl] {\code{STATUS_OK(token[32], ack)}} (2.7,-8.6);
+\draw[rmsg] (2.7,-9.15) -- node[lbl] {\code{g_idle_add()} $\rightarrow$ \code{dashboard}} (0,-9.15);
+
+% Phase 4
+\node[phase, anchor=west] at (-1.05,-9.7) {4. Upload (3 pași)};
+\draw[msg] (0,-10.25) -- node[lbl] {\code{launch_task(UPLOAD)}} (2.7,-10.25);
+\draw[msg] (2.7,-10.8) -- node[lbl] {\code{UPLOAD_INIT} $\rightarrow$ \code{CHUNK} $\rightarrow$ \code{FINISH}} (10.8,-10.8);
+\draw[rmsg] (10.8,-11.35) -- node[lbl] {\code{STATUS_OK(file_id, ack)}} (2.7,-11.35);
+
+% Phase 5
+\node[phase, anchor=west] at (-1.05,-11.85) {5. Deconectare};
+\draw[msg] (0,-12.2) -- node[lbl] {\code{CMD_LOGOUT(token)}} (10.8,-12.2);
+\draw[rmsg] (10.8,-12.7) -- node[lbl] {\code{STATUS_OK} + \code{close(fd)} + \code{free(ctx)}} (0,-12.7);
+\end{tikzpicture}%
+}
+\caption{Diagrama de secvență a interacțiunii client--server și a delegării thread-urilor.}
+\label{fig:seq}
+\end{figure}
+
+% ============================================================================
+\section{Protocolul de Comunicare (PCSP v1)}
+% ============================================================================
+
+\textbf{PCSP v1} este un protocol binar sincron de tip \emph{cerere--răspuns} peste TCP. Fiecare mesaj este trimis sub forma unui cadru compus dintr-un \textbf{antet fix de 8 octeți} (\code{PCSP_HEADER_SIZE}) și un \textbf{payload opțional} de până la \code{PCSP_MAX_PAYLOAD = 65536} octeți (Figura~\ref{fig:frame}).
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[font=\scriptsize]
+\draw[fill=blue!16, draw=blue!65!black] (0,0) rectangle (1.7,0.75) node[pos=.5, text=blue!90!black] {\textbf{\code{version}} (1B)};
+\draw[fill=cyan!16, draw=cyan!65!black] (1.7,0) rectangle (3.5,0.75) node[pos=.5, text=cyan!90!black] {\textbf{\code{opcode}} (1B)};
+\draw[fill=orange!18, draw=orange!75!black] (3.5,0) rectangle (5.9,0.75) node[pos=.5, text=orange!90!black] {\textbf{\code{status}} (2B, BE)};
+\draw[fill=violet!15, draw=violet!65!black] (5.9,0) rectangle (8.9,0.75) node[pos=.5, text=violet!90!black] {\textbf{\code{payload_len}} (4B, BE)};
+\draw[fill=green!12, draw=green!55!black] (8.9,0) rectangle (12.2,0.75) node[pos=.5, text=green!60!black] {\textbf{\code{payload}} ($0\dots 65536$ B)};
+
+\node[above, font=\tiny] at (0.85,0.78) {octet 0};
+\node[above, font=\tiny] at (2.6,0.78) {octet 1};
+\node[above, font=\tiny] at (4.7,0.78) {octeții 2..3};
+\node[above, font=\tiny] at (7.4,0.78) {octeții 4..7};
+\node[above, font=\tiny] at (10.55,0.78) {octeții $8\dots 8+\text{len}-1$};
+
+\draw[decorate, decoration={brace, amplitude=4pt, mirror}, thick, blue!70!black] (0.05,-0.12) -- (8.85,-0.12) node[midway, below=4pt, font=\tiny\bfseries, text=blue!80!black] {Antet fix (8 octeți, big-endian)};
+\draw[decorate, decoration={brace, amplitude=4pt, mirror}, thick, green!55!black] (8.95,-0.12) -- (12.15,-0.12) node[midway, below=4pt, font=\tiny\bfseries, text=green!60!black] {Date comandă / răspuns};
+\end{tikzpicture}%
+}
+\caption{Structura cadrului binar PCSP v1 (\emph{BE = network byte order / big-endian}).}
+\label{fig:frame}
+\end{figure}
+
+\subsection{Constante și tipuri de serializare}
+
+Constantele de bază ale protocolului sunt: \code{PCSP_VERSION = 0x01}, dimensiunea unui chunk \code{PCSP_CHUNK_SIZE = 32768} (32~KiB), lungimea token-ului de sesiune \code{PCSP_TOKEN_LEN = 32} (hex) și dimensiunea maximă a unui fișier la încărcare de 100~MB. Câmpurile din payload folosesc 5 tipuri primitive (toate în ordine \emph{big-endian}):
+\begin{itemize}
+    \item \code{str}: lungime \code{uint16_t} urmată de octeți UTF-8 (fără caracter nul);
+    \item \code{u8}, \code{u32}, \code{u64}: întregi fără semn pe 1, 4, respectiv 8 octeți;
+    \item \code{bytes}: lungime \code{uint32_t} urmată de date binare brute (pentru chunk-uri).
+\end{itemize}
+
+\subsection{Comenzi și coduri de status}
+
+Toate răspunsurile serverului au \code{opcode = RESP_GENERIC (0x80)} și un cod de status în antet. În caz de eroare (\code{status != STATUS_OK}), payload-ul conține un singur câmp \code{[str mesaj_eroare]}. Specificația completă a celor 15 comenzi este prezentată în Tabelul~\ref{tab:opcodes}, iar codurile de status în Tabelul~\ref{tab:status}.
+
+\begin{table}[H]
+\centering
+\caption{Specificația completă a celor 15 comenzi PCSP v1 (\code{Auth}: necesită autentificare).}
+\label{tab:opcodes}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{1.2}
+\rowcolors{2}{gray!6}{white}
+\begin{tabularx}{\textwidth}{@{}ll c L{2.7cm} L{2.3cm} >{\raggedright\arraybackslash}X@{}}
+\toprule
+\rowcolor{blue!12}
+\textbf{Op} & \textbf{Nume} & \textbf{Auth} & \textbf{Payload Cerere} & \textbf{Payload Răspuns (\code{OK})} & \textbf{Validări Server} \\
+\midrule
+\code{0x01} & \code{CMD_REGISTER} & Nu & \code{[str user][str pass]} & \code{[str ack]} & \code{user} 3..32 (\code{alnum/_}), \code{pass} $\ge 8$ \\
+\code{0x02} & \code{CMD_LOGIN} & Nu & \code{[str user][str pass]} & \code{[str tok][str ack]} & \code{user}, \code{pass} nevide; token 32 hex \\
+\code{0x03} & \code{CMD_LOGOUT} & Da & \code{[str token]} & \code{[str ack]} + close & \code{token == session_token} \\
+\code{0x04} & \code{CMD_LIST} & Da & \code{[str tok][str dir]} & \code{[str ack]} & \code{dir[0]=='/'}, fără \code{".."} \\
+\code{0x05} & \code{CMD_UPLOAD_INIT} & Da & \code{[str tok][str name][u64 sz][str sha]} & \code{[u32 tid][u32 csz][str ack]} & fără \code{'/'}/\code{".."}, $1\le\text{sz}\le 100$MB, 64 hex \\
+\code{0x06} & \code{CMD_UPLOAD_CHUNK} & Da & \code{[str tok][u32 tid][u32 idx][bytes]} & \code{[str ack]} & \code{active_upload}, \code{tid} activ, \code{len > 0} \\
+\code{0x07} & \code{CMD_UPLOAD_FINISH} & Da & \code{[str tok][u32 tid]} & \code{[u32 fid][str ack]} & \code{active_upload}, \code{tid} activ \\
+\code{0x08} & \code{CMD_DOWNLOAD_INIT} & Da & \code{[str tok][u32 fid]} & \code{[str ack]} & \code{file_id > 0} \\
+\code{0x09} & \code{CMD_DOWNLOAD_CHUNK} & Da & \code{[str tok][u32 fid][u32 idx]} & \code{[str ack]} & \code{file_id > 0} \\
+\code{0x0A} & \code{CMD_DELETE} & Da & \code{[str tok][u32 fid]} & \code{[str ack]} & \code{file_id > 0} \\
+\code{0x0B} & \code{CMD_SHARE} & Da & \code{[str tok][u32 fid][str tgt][u8 perm]} & \code{[str ack]} & \code{fid > 0}, \code{tgt} valid, \code{perm} $\in\{1,2\}$ \\
+\code{0x0C} & \code{CMD_UNSHARE} & Da & \code{[str tok][u32 fid][str tgt]} & \code{[str ack]} & \code{fid > 0}, \code{tgt} valid \\
+\code{0x0D} & \code{CMD_FILE_INFO} & Da & \code{[str tok][u32 fid]} & \code{[str ack]} & \code{file_id > 0} \\
+\code{0x0E} & \code{CMD_RECOVER} & Da & \code{[str tok][u32 fid]} & \code{[str ack]} & \code{file_id > 0} \\
+\code{0x0F} & \code{CMD_PING} & Nu & \emph{(gol, 0 octeți)} & \code{[str "PONG"]} & \code{payload_len == 0} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{Codurile de status PCSP v1 definite în \code{PcspStatus}.}
+\label{tab:status}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.2}
+\rowcolors{2}{gray!6}{white}
+\begin{tabularx}{\textwidth}{@{}ll X@{}}
+\toprule
+\rowcolor{teal!12}
+\textbf{Cod Hex} & \textbf{Simbol} & \textbf{Semnificație} \\
+\midrule
+\code{0x0000} & \code{STATUS_OK} & Operație executată cu succes. \\
+\code{0x0100} & \code{ERR_INVALID_VERSION} & Versiunea din antet este diferită de \code{0x01}. \\
+\code{0x0101} & \code{ERR_UNKNOWN_OPCODE} & Cod de operație nerecunoscut de server. \\
+\code{0x0102} & \code{ERR_BAD_PARAMS} & Payload malformat sau parametri invalizi. \\
+\code{0x0103} & \code{ERR_PAYLOAD_TOO_LARGE} & \code{payload_len} depășește limita de 65536 octeți. \\
+\code{0x0200} & \code{ERR_UNAUTHORIZED} & Sesiune neautentificată sau token invalid. \\
+\code{0x0201} & \code{ERR_FORBIDDEN} & Rezervat (faza 2): acces interzis la resursă / ACL insuficient. \\
+\code{0x0202} & \code{ERR_AUTH_FAILED} & Rezervat (faza 2): credențiale incorecte la autentificare. \\
+\code{0x0300} & \code{ERR_NOT_FOUND} & Rezervat (faza 2): fișier sau director inexistent. \\
+\code{0x0301} & \code{ERR_INTEGRITY_FAILED} & Rezervat (faza 2): eșec la verificarea SHA-256 / paritate. \\
+\code{0x0500} & \code{ERR_INTERNAL} & Eroare internă sau pierdere a conexiunii TCP pe client. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ============================================================================
+\section{Scenarii de Utilizare}
+% ============================================================================
+
+\subsection{Scenarii de execuție cu succes}
+
+\begin{enumerate}
+    \item \textbf{S1 --- Înregistrare, autentificare și listare.} Utilizatorul se conectează la server din interfața GTK~3, introduce un nume de utilizator și o parolă (minim 8 caractere) și apasă \emph{Register} $\rightarrow$ serverul confirmă cu \code{STATUS_OK}. La \emph{Login}, serverul generează un token de sesiune și îl returnează clientului, care trece pe ecranul principal. Ulterior, cererea \code{CMD_LIST} pentru \code{"/docs"} este confirmată cu \code{STATUS_OK}.
+    \item \textbf{S2 --- Încărcare fișier în 3 pași.} Din ecranul principal, utilizatorul alege un fișier local. Clientul trimite \code{CMD_UPLOAD_INIT} (primește \code{transfer_id}), apoi \code{CMD_UPLOAD_CHUNK} cu datele fișierului și la final \code{CMD_UPLOAD_FINISH} (primește \code{file_id}). Fișierul apare în tabel cu statusul \code{Uploaded}.
+    \item \textbf{S3 --- Partajare, descărcare și recuperare (multi-client).} Doi clienți se conectează simultan la server. Primul partajează un fișier către al doilea (\code{CMD_SHARE}), al doilea inițiază descărcarea (\code{CMD_DOWNLOAD_INIT} și \code{CMD_DOWNLOAD_CHUNK}), iar apoi primul revocă accesul (\code{CMD_UNSHARE}), șterge fișierul (\code{CMD_DELETE}) și îl recuperează (\code{CMD_RECOVER}). La final, ambii se deconectează cu \code{CMD_LOGOUT}.
+\end{enumerate}
+
+\subsection{Scenarii de eșec}
+
+\begin{enumerate}
+    \item \textbf{E1 --- Comandă fără autentificare.} După conectarea TCP, utilizatorul trimite \code{CMD_LIST} fără să se autentifice înainte $\rightarrow$ serverul respinge cererea cu \code{ERR_UNAUTHORIZED} și mesajul \code{"Autentificare necesara"}.
+    \item \textbf{E2 --- Parametri invalizi.} Utilizatorul trimite \code{file_id = 0} la partajare sau o cale invalidă cu \code{".."} la listare (\code{"/docs/../secret"}) $\rightarrow$ serverul detectează eroarea și răspunde cu \code{ERR_BAD_PARAMS}.
+    \item \textbf{E3 --- Cadru invalid sau pierderea conexiunii.} La o versiune de protocol greșită sau un opcode necunoscut, serverul răspunde cu \code{ERR_INVALID_VERSION}, respectiv \code{ERR_UNKNOWN_OPCODE}. Dacă serverul se oprește brusc în timpul unei comenzi, clientul detectează pierderea conexiunii TCP, afișează \code{ERR_INTERNAL} și revine la ecranul de autentificare.
+\end{enumerate}
+
+% ============================================================================
+\section{Concluzii}
+% ============================================================================
+
+Soluția implementată oferă o bază completă de comunicație și concurență pentru sistemul \emph{Personal Cloud Storage}: un server TCP multi-threaded și un client grafic GTK~3, capabile să schimbe și să valideze toate cele 15 comenzi ale protocolului binar PCSP v1.
+
+Ca îmbunătățiri viitoare pentru produsul final, se pot adăuga:
+\begin{itemize}
+    \item \textbf{Securitate:} criptarea comunicației cu TLS (OpenSSL) și verificarea reală a integrității fișierelor prin SHA-256;
+    \item \textbf{Persistență:} stocarea utilizatorilor, a metadatelor și a permisiunilor într-o bază de date SQLite, împreună cu salvarea fișierelor pe disc și blocuri de paritate XOR;
+    \item \textbf{Scalabilitate și UX:} înlocuirea modelului \emph{thread-per-client} cu un \emph{thread pool} și adăugarea unei bare de progres în interfață pentru fișiere mari.
+\end{itemize}
+
+\begin{thebibliography}{8}
+\bibitem{rfc9293}
+Eddy, W.: RFC 9293: Transmission Control Protocol (TCP). IETF (2022)
+
+\bibitem{posix2017}
+IEEE / The Open Group: POSIX.1-2017 (IEEE Std 1003.1-2017) --- Threads and Sockets Interfaces (2018)
+
+\bibitem{stevens2003}
+Stevens, W.R., Fenner, B., Rudoff, A.M.: UNIX Network Programming, Vol. 1: The Sockets Networking API, 3rd edn. Addison-Wesley (2003)
+
+\bibitem{beej}
+Hall, B.: Beej's Guide to Network Programming: Using Internet Sockets (2024)
+
+\bibitem{gtk3docs}
+The GNOME Project: GTK+ 3 Reference Manual \& GLib Main Event Loop (\code{g_idle_add}). \url{https://docs.gtk.org/gtk3/}
+
+\bibitem{iso_c11}
+ISO/IEC: Programming Languages --- C (ISO/IEC 9899:2011) (2011)
+\end{thebibliography}
+
+\end{document}
