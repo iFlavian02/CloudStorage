@@ -57,3 +57,5 @@ dkms.conf
 *.dwo
 
 PLAN.md
+certs/
+storage/
