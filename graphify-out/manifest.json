@@ -12,15 +12,15 @@
     "semantic_hash": ""
   },
   "common/protocol.c": {
-    "mtime": 1795877632.3681333,
-    "seen": 1795877894.2680957,
-    "ast_hash": "6ddf526e46f367d4cd55bfa43b94b476",
+    "mtime": 1797874979.3215992,
+    "seen": 1797875011.4246511,
+    "ast_hash": "5c0678e873c608aa48351bb77c53c9da",
     "semantic_hash": ""
   },
   "common/protocol.h": {
-    "mtime": 1795877632.390264,
-    "seen": 1795877894.2680976,
-    "ast_hash": "8f7ecfabab23ceae10a5b3f055ac1b48",
+    "mtime": 1797874979.3215992,
+    "seen": 1797875011.424653,
+    "ast_hash": "ad9e6649ea289e0765d66782f28e98e7",
     "semantic_hash": ""
   },
   "server/client_handler.c": {
@@ -60,15 +60,57 @@
     "semantic_hash": ""
   },
   "tests/test_protocol.c": {
-    "mtime": 1795877632.3361335,
-    "seen": 1795877894.2681057,
-    "ast_hash": "aafe5882a77b0b644a7433503206f415",
+    "mtime": 1797874979.3215992,
+    "seen": 1797875011.4246683,
+    "ast_hash": "23c0a6ef5177779fd9b3fc85273ec8f1",
     "semantic_hash": ""
   },
   "tests/test_server_concurrency.py": {
     "mtime": 1795877632.3213542,
     "seen": 1795877894.268107,
     "ast_hash": "bacbc7c0d6b73a18b7f384f3cea1b9fd",
+    "semantic_hash": ""
+  },
+  "common/crypto.c": {
+    "mtime": 1797874979.3215992,
+    "seen": 1797875011.4246461,
+    "ast_hash": "5c118b0be7d34a8832d125cc4502c56e",
+    "semantic_hash": ""
+  },
+  "common/crypto.h": {
+    "mtime": 1797874979.3215992,
+    "seen": 1797875011.424649,
+    "ast_hash": "82bd3aa445f1c999d3236e8eae9ac380",
+    "semantic_hash": ""
+  },
+  "common/transport.c": {
+    "mtime": 1797874979.3215992,
+    "seen": 1797875011.4246542,
+    "ast_hash": "59fa2cddd849224ba0de2e933379dc99",
+    "semantic_hash": ""
+  },
+  "common/transport.h": {
+    "mtime": 1797874979.3215992,
+    "seen": 1797875011.424656,
+    "ast_hash": "91780c4d905c26ab878271da79f9edf7",
+    "semantic_hash": ""
+  },
+  "tests/test_crypto.c": {
+    "mtime": 1797874979.3215992,
+    "seen": 1797875011.424667,
+    "ast_hash": "ea6070c5085a4ada607201c6c13b8bbc",
+    "semantic_hash": ""
+  },
+  "README.md": {
+    "mtime": 1795878340.307908,
+    "seen": 1797875011.424671,
+    "ast_hash": "9292956220234199d9599a22266878fb",
+    "semantic_hash": ""
+  },
+  "docs/sequence_diagram.txt": {
+    "mtime": 1795893855.9072113,
+    "seen": 1797875011.4246724,
+    "ast_hash": "ad7acf1a43cd8954d9b680f936b43a5e",
     "semantic_hash": ""
   }
 }
