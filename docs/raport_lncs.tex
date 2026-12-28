@@ -61,7 +61,7 @@ Obiectivul proiectului \emph{Personal Cloud Storage} este realizarea unei aplica
     \item \textbf{TCP și TLS 1.2+/1.3 (OpenSSL 3.x)} \cite{rfc9293,rfc8446,openssl3,nist_gcm}: peste transportul fiabil TCP rulează un canal TLS cu versiune minimă \code{TLS1_2_VERSION} și verificare X.509 (\code{SSL_VERIFY_PEER}). Biblioteca OpenSSL \code{libcrypto} asigură și operațiile criptografice EVP: \textbf{AES-256-GCM}, \textbf{PBKDF2-HMAC-SHA256} (100\,000 iterații), \textbf{SHA-256}, generare CSPRNG (\code{RAND_bytes}), comparare în timp constant (\code{CRYPTO_memcmp}) și ștergerea sigură a memoriei sensibile (\code{OPENSSL_cleanse}).
     \item \textbf{SQLite 3 (\code{libsqlite3})} \cite{sqlite3}: asigură persistența utilizatorilor, a metadatelor fișierelor și a permisiunilor de partajare în \code{storage/pcs.db}, cu \code{PRAGMA foreign_keys = ON}, modul \code{WAL}, \code{SQLITE_OPEN_FULLMUTEX} și exclusiv \emph{prepared statements} (\code{sqlite3_prepare_v2} + \code{sqlite3_bind_*}) pentru eliminarea riscului de SQL injection.
     \item \textbf{POSIX Threads (\code{pthread})} \cite{posix2017}: serverul alocă un thread detașat per client, sincronizând accesul la baza de date, registrul global de sesiuni, logare și contoarele de transfer cu \code{pthread_mutex_t}. Clientul execută operațiile de rețea și transferurile multi-chunk pe thread-uri secundare pentru a păstra interfața responsivă.
-    \item \textbf{GTK 3} \cite{gtk3docs}: oferă interfața grafică a clientului (autentificare, tabel dinamic de fișiere cu 6 coloane, dialoguri de selecție/salvare, bară de progres \code{GtkProgressBar} actualizată thread-safe prin \code{g_idle_add()} și consolă colorată de protocol).
+    \item \textbf{GTK 3} \cite{gtk3docs}: oferă interfața grafică a clientului (autentificare, tabel dinamic de fișiere cu 6 coloane, dialoguri de selecție/salvare, bară de progres \code{GtkProgressBar} actualizată thread-safe prin \code{g_idle_add()}, sincronizare periodică la 3~secunde prin \code{g_timeout_add_seconds()} și consolă colorată de protocol).
 \end{itemize}
 
 % ============================================================================
@@ -88,7 +88,7 @@ Aplicația urmează arhitectura \textbf{Client--Server} și este organizată în
     \item \textbf{Clientul (\code{client/})}:
     \begin{itemize}
         \item \code{net_client.h/.c}: gestionează conexiunea TLS verificată, diagnosticul detaliat al erorilor de conectare (\code{last_error}), deserializarea listei de fișiere (\code{PcsFileEntry}) și transferurile complete multi-chunk (\code{pcs_upload_file}, \code{pcs_download_file}) cu callback de progres și verificare SHA-256;
-        \item \code{gui_main.c}: interfața GTK~3 fără date demo hardcodate, cu tabel de 6 coloane (\code{ID}, \code{Nume fișier}, \code{Dimensiune}, \code{Proprietar}, \code{Permisiuni}, \code{Redundanță}), bară de progres, \emph{auto-refresh} după operații de modificare și dezactivarea butoanelor de acțiune pe durata unui transfer activ.
+        \item \code{gui_main.c}: interfața GTK~3 fără date demo hardcodate, cu tabel de 6 coloane (\code{ID}, \code{Nume fișier}, \code{Dimensiune}, \code{Proprietar}, \code{Permisiuni}, \code{Redundanță}), bară de progres, \emph{auto-refresh} atât după operații de modificare, cât și periodic la fiecare 3~secunde (\code{g_timeout_add_seconds(3, ...)}) în mod silențios (păstrând selecția curentă în tabel și evitând suprapunerea cu transferurile active) și dezactivarea butoanelor de acțiune pe durata unui transfer.
     \end{itemize}
 \end{itemize}
 
@@ -235,7 +235,13 @@ Baza de date \code{storage/pcs.db} conține trei tabele relaționale:
     \item \code{shares(file_id, target_user_id, permission IN (1,2))}, cu cheie primară compusă și \code{ON DELETE CASCADE}.
 \end{itemize}
 
-Controlul de acces este aplicat server-side pentru fiecare comandă prin \code{db_get_permission(user_id, file_id)}: \code{3 = Owner} (toate operațiile, inclusiv \code{SHARE}/\code{UNSHARE}), \code{2 = RW} (citire + \code{DELETE}), \code{1 = R} (doar \code{LIST}, \code{DOWNLOAD}, \code{FILE_INFO}, \code{RECOVER}) și \code{0 = None} (\code{ERR_FORBIDDEN}).
+Controlul de acces este aplicat server-side pentru fiecare comandă prin \code{db_get_permission(user_id, file_id)} și reflectat direct în listarea \code{db_list_files_for_user(user_id, dir_path)}:
+\begin{itemize}
+    \item \code{3 = Owner}: proprietarul fișierului are control complet, inclusiv \code{DELETE}, \code{SHARE} și \code{UNSHARE};
+    \item \code{2 = RW}: permisiune elevată acordată explicit prin tabela \code{shares}, care adaugă dreptul de \code{DELETE};
+    \item \code{1 = R}: permisiunea implicită pentru orice utilizator autentificat pe fișierele încărcate de alți clienți, permițând vizualizarea imediată prin \code{CMD_LIST}, precum și operațiile \code{DOWNLOAD}, \code{FILE_INFO} și \code{RECOVER};
+    \item \code{0 = None}: returnat atunci când fișierul nu există în baza de date.
+\end{itemize}
 
 \subsection{Motorul de stocare redundantă XOR}
 
@@ -305,7 +311,7 @@ Toate răspunsurile serverului au \code{opcode = RESP_GENERIC (0x80)}. În caz d
 \code{0x01} & \code{CMD_REGISTER} & Nu & \code{[str user][str pass]} & \code{[str ack]} & Salt 16B + PBKDF2 $\rightarrow$ \code{db_create_user} (\code{ERR_AUTH_FAILED} dacă există) \\
 \code{0x02} & \code{CMD_LOGIN} & Nu & \code{[str user][str pass]} & \code{[str tok][str ack]} & Verifică PBKDF2 $\rightarrow$ \code{session_create} (token 32 hex) \\
 \code{0x03} & \code{CMD_LOGOUT} & Da & \code{[str token]} & \code{[str ack]} + close & \code{session_remove}, \code{SSL_shutdown}, curăță transferuri \\
-\code{0x04} & \code{CMD_LIST} & Da & \code{[str tok][str dir]} & \code{[u32 cnt]} + \code{cnt}$\times$\code{[u32 id][str name][u64 sz][str owner][u8 perm][u8 ok]} & Listează fișierele proprii/partajate + \code{storage_verify_file} \\
+\code{0x04} & \code{CMD_LIST} & Da & \code{[str tok][str dir]} & \code{[u32 cnt]} + \code{cnt}$\times$\code{[u32 id][str name][u64 sz][str owner][u8 perm][u8 ok]} & Listează toate fișierele din director (implicit \code{R}, \code{RW} partajat sau \code{Owner}) + \code{storage_verify_file} \\
 \code{0x05} & \code{CMD_UPLOAD_INIT} & Da & \code{[str tok][str name][u64 sz][str sha]} & \code{[u32 tid][u32 csz][str ack]} & Creează \code{storage/tmp/up_<cid>_<tid>.tmp} (\code{0600}) \\
 \code{0x06} & \code{CMD_UPLOAD_CHUNK} & Da & \code{[str tok][u32 tid][u32 idx][bytes]} & \code{[str ack]} & Verifică \code{idx == next_chunk_idx}, limită dimensiune, scrie în \code{.tmp} \\
 \code{0x07} & \code{CMD_UPLOAD_FINISH} & Da & \code{[str tok][u32 tid]} & \code{[u32 fid][str ack]} & Verifică size + SHA-256, criptează AES-GCM, DB + 4 blocuri XOR, șterge \code{.tmp} \\
@@ -359,7 +365,7 @@ Funcționalitatea sistemului este validată atât prin teste unitare dedicate (\
 
 \begin{enumerate}
     \item \textbf{S1 --- Înregistrare, autentificare și upload multi-chunk criptat.} Utilizatorul \code{ana} se conectează prin TLS la server, creează contul (\code{CMD_REGISTER}) și se autentifică (\code{CMD_LOGIN}). Clientul declanșează automat \code{CMD_LIST}, apoi \code{ana} încarcă un fișier binar de 150~KB. Bara de progres evoluează pe durata celor 5 chunk-uri, serverul verifică SHA-256, criptează cu AES-256-GCM și salvează cele 4 blocuri \code{.blk} în \code{storage/node_*}; pe disc nu există nicio secvență din textul clar, iar fișierul apare imediat în tabel cu \code{Owner} și \code{4/4 OK}.
-    \item \textbf{S2 --- Partajare și descărcare între doi clienți.} Un al doilea client autentificat ca \code{ion} nu vede inițial fișierul. După ce \code{ana} execută \code{CMD_SHARE} cu permisiune \code{R} către \code{ion}, fișierul apare în lista lui \code{ion} cu permisiunea \code{R}. \code{ion} apasă \emph{Download}, alege calea din \code{GtkFileChooserDialog} și descarcă fișierul pe chunk-uri; clientul verifică la final că SHA-256 al fișierului salvat este identic cu originalul.
+    \item \textbf{S2 --- Vizibilitate automată, descărcare și elevare permisiuni între doi clienți.} Un al doilea client autentificat ca \code{ion} vede automat fișierul încărcat de \code{ana} în cel mult 3~secunde (prin timer-ul de \emph{auto-refresh} \code{CMD_LIST}), cu permisiunea implicită \code{R}. \code{ion} selectează fișierul, apasă \emph{Download}, alege calea din \code{GtkFileChooserDialog} și descarcă fișierul pe chunk-uri; clientul verifică la final că SHA-256 al fișierului salvat este identic cu originalul. Opțional, \code{ana} poate executa \code{CMD_SHARE} cu permisiune \code{RW} către \code{ion} pentru a-i acorda și drept de ștergere.
     \item \textbf{S3 --- Detecție corupere și auto-recuperare XOR.} Dacă blocul \code{storage/node_1/<file_id>.blk} este corupt sau șters de pe disc, \code{CMD_LIST} raportează \code{3/4 Degraded}, iar \code{CMD_FILE_INFO} indică exact \code{node_1=CORRUPT}. Apelarea \code{CMD_RECOVER} (sau direct \code{CMD_DOWNLOAD}) reconstruiește blocul lipsă prin XOR din celelalte 3 noduri, readuce starea la \code{4/4 OK} și livrează fișierul intact.
 \end{enumerate}
 
@@ -367,7 +373,7 @@ Funcționalitatea sistemului este validată atât prin teste unitare dedicate (\
 
 \begin{enumerate}
     \item \textbf{E1 --- Autentificare eșuată și acces neautentificat.} Încercarea de \code{CMD_LOGIN} cu parolă greșită sau \code{CMD_REGISTER} cu un utilizator existent este respinsă cu \code{ERR_AUTH_FAILED}. Trimiterea \code{CMD_LIST} fără autentificare prealabilă este respinsă cu \code{ERR_UNAUTHORIZED}.
-    \item \textbf{E2 --- Încălcarea controlului de acces (ACL).} Utilizatorul \code{ion} (având doar permisiune \code{R}) încearcă \code{CMD_DELETE} sau \code{CMD_SHARE} pe fișierul partajat $\rightarrow$ serverul răspunde cu \code{ERR_FORBIDDEN}. Un al treilea utilizator fără acces (\code{charlie}) primește \code{ERR_FORBIDDEN} la \code{CMD_DOWNLOAD_INIT}, iar un \code{file_id} inexistent întoarce \code{ERR_NOT_FOUND}.
+    \item \textbf{E2 --- Încălcarea controlului de acces (ACL).} Utilizatorul \code{ion} (având permisiunea implicită \code{R}) încearcă \code{CMD_DELETE}, \code{CMD_SHARE} sau \code{CMD_UNSHARE} pe fișierul încărcat de \code{ana} $\rightarrow$ serverul răspunde cu \code{ERR_FORBIDDEN}. Chiar și după acordarea permisiunii \code{RW}, operațiile \code{CMD_SHARE} și \code{CMD_UNSHARE} rămân rezervate exclusiv proprietarului (\code{ERR_FORBIDDEN}), iar un \code{file_id} inexistent întoarce \code{ERR_NOT_FOUND}.
     \item \textbf{E3 --- Corupere dublă și deconectare bruscă în timpul transferului.} Coruperea simultană a două noduri (\code{node_0} și \code{node_2}) depășește capacitatea de corecție a parității XOR, astfel încât \code{CMD_RECOVER} și \code{CMD_DOWNLOAD_INIT} întorc \code{ERR_INTEGRITY_FAILED}. La o deconectare bruscă a clientului după \code{CMD_UPLOAD_CHUNK}, thread-ul serverului șterge automat fișierul temporar din \code{storage/tmp/} și eliberează toate resursele sesiunii.
 \end{enumerate}
 
@@ -375,7 +381,7 @@ Funcționalitatea sistemului este validată atât prin teste unitare dedicate (\
 \section{Concluzii}
 % ============================================================================
 
-Produsul final \emph{Personal Cloud Storage} implementează un sistem complet de stocare și partajare în cloud în C11: comunicație securizată prin TLS~1.2+/1.3 cu protocolul binar PCSP v1, server concurent multi-threaded cu registru global de sesiuni, persistență și ACL în SQLite~3, criptare autentificată AES-256-GCM în repaus, stocare redundantă XOR cu auto-recuperare și client grafic GTK~3 cu transferuri multi-chunk și bară de progres.
+Produsul final \emph{Personal Cloud Storage} implementează un sistem complet de stocare și partajare în cloud în C11: comunicație securizată prin TLS~1.2+/1.3 cu protocolul binar PCSP v1, server concurent multi-threaded cu registru global de sesiuni, persistență și ACL în SQLite~3 (cu vizibilitate implicită de citire pentru toți utilizatorii autentificați și elevare controlată la \code{RW}), criptare autentificată AES-256-GCM în repaus, stocare redundantă XOR cu auto-recuperare și client grafic GTK~3 cu sincronizare automată la 3~secunde, transferuri multi-chunk și bară de progres.
 
 Ca direcții de extindere ulterioară a sistemului se pot considera:
 \begin{itemize}
