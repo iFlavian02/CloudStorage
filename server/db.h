@@ -95,7 +95,7 @@ int db_update_file_blocks(uint32_t file_id, uint32_t block_size,
 /* Fetch file metadata by ID. Returns DB_OK, DB_ERR_NOT_FOUND, or error. */
 int db_get_file(uint32_t file_id, DbFile *out_file);
 
-/* List files owned by user_id (perm=3) and shared with user_id (perm=1 or 2).
+/* List all files visible to user_id (owner=3, explicit share perm, or default read=1).
  * If dir_path is non-NULL and non-empty, filters by dir_path.
  * Allocates *out_arr (caller must free(*out_arr)). */
 int db_list_files_for_user(uint32_t user_id, const char *dir_path,

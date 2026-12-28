@@ -43,6 +43,7 @@ typedef struct {
     int active_workers;
     int shutting_down;
     int transfer_active;
+    guint auto_refresh_id;
 
     GtkWidget *window;
     GtkWidget *stack;
@@ -91,11 +92,13 @@ typedef struct {
     char target_user[64];
     uint32_t file_id;
     uint8_t perm;
+    int silent;
 } TaskArg;
 
 typedef struct {
     AppState *app;
     TaskKind kind;
+    int silent;
     int op_rc;
     PcsResponse resp;
     PcsFileEntry *list_entries;
@@ -243,6 +246,18 @@ static void set_transfer_buttons_sensitive(AppState *app, gboolean sensitive)
 static void populate_file_table(AppState *app, const PcsFileEntry *entries,
                                 size_t count)
 {
+    GtkTreeSelection *sel =
+        gtk_tree_view_get_selection(GTK_TREE_VIEW(app->tree_view));
+    GtkTreeModel *model = NULL;
+    GtkTreeIter sel_iter;
+    int has_sel = 0;
+    guint selected_id = 0;
+
+    if (sel != NULL && gtk_tree_selection_get_selected(sel, &model, &sel_iter)) {
+        gtk_tree_model_get(model, &sel_iter, COL_FILE_ID, &selected_id, -1);
+        has_sel = 1;
+    }
+
     gtk_list_store_clear(app->file_store);
     for (size_t i = 0; i < count; i++) {
         char size_str[64];
@@ -259,10 +274,14 @@ static void populate_file_table(AppState *app, const PcsFileEntry *entries,
                            COL_REDUNDANCY,
                            redundancy_to_label(entries[i].healthy_blocks),
                            -1);
+
+        if (has_sel && sel != NULL && (guint)entries[i].file_id == selected_id) {
+            gtk_tree_selection_select_iter(sel, &iter);
+        }
     }
 }
 
-static void trigger_list_refresh(AppState *app)
+static void trigger_list_refresh_ex(AppState *app, int silent)
 {
     const char *dir = gtk_entry_get_text(GTK_ENTRY(app->entry_dir_path));
     if (dir == NULL || dir[0] == '\0') {
@@ -273,8 +292,62 @@ static void trigger_list_refresh(AppState *app)
     if (arg == NULL) {
         return;
     }
+    arg->silent = silent;
     snprintf(arg->dir_path, sizeof(arg->dir_path), "%s", dir);
     launch_task(app, arg);
+}
+
+static void trigger_list_refresh(AppState *app)
+{
+    trigger_list_refresh_ex(app, 0);
+}
+
+static void stop_auto_refresh(AppState *app)
+{
+    if (app->auto_refresh_id != 0) {
+        g_source_remove(app->auto_refresh_id);
+        app->auto_refresh_id = 0;
+    }
+}
+
+static gboolean on_auto_refresh_tick(gpointer data)
+{
+    AppState *app = (AppState *)data;
+
+    pthread_mutex_lock(&app->state_lock);
+    int shutting_down = app->shutting_down;
+    int active_workers = app->active_workers;
+    pthread_mutex_unlock(&app->state_lock);
+
+    if (shutting_down) {
+        app->auto_refresh_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+
+    pthread_mutex_lock(&app->client.lock);
+    int connected = app->client.connected;
+    int authenticated = app->client.authenticated;
+    pthread_mutex_unlock(&app->client.lock);
+
+    if (!connected || !authenticated) {
+        app->auto_refresh_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+
+    if (app->transfer_active || active_workers > 0) {
+        return G_SOURCE_CONTINUE;
+    }
+
+    trigger_list_refresh_ex(app, 1);
+    return G_SOURCE_CONTINUE;
+}
+
+static void start_auto_refresh(AppState *app)
+{
+    if (app->auto_refresh_id == 0) {
+        app->auto_refresh_id =
+            g_timeout_add_seconds(3, on_auto_refresh_tick, app);
+    }
 }
 
 static gboolean on_progress_update(gpointer data)
@@ -380,7 +453,8 @@ static gboolean on_task_complete(gpointer data)
     if (res->kind == TASK_CONNECT) {
         const char *tag = (res->op_rc == 0) ? "ok" : "err";
         console_append(app, tag, res->info_msg);
-    } else if (res->resp.req_opcode != 0 || res->resp.message[0] != '\0') {
+    } else if ((!res->silent || res->resp.status != STATUS_OK) &&
+               (res->resp.req_opcode != 0 || res->resp.message[0] != '\0')) {
         console_log_response(app, &res->resp);
     }
 
@@ -388,6 +462,7 @@ static gboolean on_task_complete(gpointer data)
                          res->client_authenticated, res->client_username);
 
     if (!res->client_connected || !res->client_authenticated) {
+        stop_auto_refresh(app);
         gtk_list_store_clear(app->file_store);
         const char *cur_page =
             gtk_stack_get_visible_child_name(GTK_STACK(app->stack));
@@ -399,8 +474,10 @@ static gboolean on_task_complete(gpointer data)
     if (res->kind == TASK_LOGIN && res->resp.status == STATUS_OK &&
         res->client_authenticated) {
         gtk_stack_set_visible_child_name(GTK_STACK(app->stack), "dashboard");
+        start_auto_refresh(app);
         trigger_list_refresh(app);
     } else if (res->kind == TASK_LOGOUT && res->resp.status == STATUS_OK) {
+        stop_auto_refresh(app);
         gtk_list_store_clear(app->file_store);
         gtk_stack_set_visible_child_name(GTK_STACK(app->stack), "login");
     } else if (res->kind == TASK_LIST && res->resp.status == STATUS_OK) {
@@ -431,6 +508,7 @@ static void *worker_thread_fn(void *arg_ptr)
     if (res != NULL) {
         res->app = app;
         res->kind = arg->kind;
+        res->silent = arg->silent;
 
         switch (arg->kind) {
         case TASK_CONNECT:
@@ -989,6 +1067,8 @@ static void on_window_destroy(GtkWidget *widget, gpointer data)
 {
     (void)widget;
     AppState *app = (AppState *)data;
+
+    stop_auto_refresh(app);
 
     pthread_mutex_lock(&app->state_lock);
     app->shutting_down = 1;

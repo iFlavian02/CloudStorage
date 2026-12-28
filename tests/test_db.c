@@ -149,10 +149,10 @@ static void test_files_shares_and_cascade(uint32_t alice_id, uint32_t bob_id,
     assert(strcmp(fetched.hash_bp, fa1.hash_bp) == 0);
     assert(db_get_file(999999u, &fetched) == DB_ERR_NOT_FOUND);
 
-    /* Permissions before sharing */
+    /* Permissions before sharing (default read access for authenticated users) */
     assert(db_get_permission(alice_id, fa1_id) == DB_PERM_OWNER);
-    assert(db_get_permission(bob_id, fa1_id) == DB_PERM_NONE);
-    assert(db_get_permission(charlie_id, fa1_id) == DB_PERM_NONE);
+    assert(db_get_permission(bob_id, fa1_id) == DB_PERM_R);
+    assert(db_get_permission(charlie_id, fa1_id) == DB_PERM_R);
     assert(db_get_permission(alice_id, 999999u) == DB_PERM_NONE);
 
     /* Invalid share permissions and foreign keys */
@@ -195,22 +195,25 @@ static void test_files_shares_and_cascade(uint32_t alice_id, uint32_t bob_id,
     assert(entries[0].perm == DB_PERM_OWNER);
     free(entries);
 
-    /* List all files for alice (NULL dir_path) -> fa1 and fa2 */
+    /* List all files for alice (NULL dir_path) -> fa1, fa2, and bob's fb1 */
     assert(db_list_files_for_user(alice_id, NULL, &entries, &count) == DB_OK);
-    assert(count == 2);
+    assert(count == 3);
     free(entries);
 
-    /* List files for charlie in "/" -> only shared fa1 (R) */
+    /* List files for charlie in "/" -> fa1 (R) and bob's fb1 (R) */
     assert(db_list_files_for_user(charlie_id, "/", &entries, &count) == DB_OK);
-    assert(count == 1);
+    assert(count == 2);
     assert(entries[0].file_id == fa1_id);
     assert(strcmp(entries[0].owner_username, "alice") == 0);
     assert(entries[0].perm == DB_PERM_R);
+    assert(entries[1].file_id == fb1_id);
+    assert(strcmp(entries[1].owner_username, "bob") == 0);
+    assert(entries[1].perm == DB_PERM_R);
     free(entries);
 
-    /* Delete share for charlie */
+    /* Delete share for charlie -> reverts to default read permission */
     assert(db_delete_share(fa1_id, charlie_id) == DB_OK);
-    assert(db_get_permission(charlie_id, fa1_id) == DB_PERM_NONE);
+    assert(db_get_permission(charlie_id, fa1_id) == DB_PERM_R);
     assert(db_delete_share(fa1_id, charlie_id) == DB_ERR_NOT_FOUND);
     assert(count_all_shares_raw() == 1);
 
@@ -228,10 +231,12 @@ static void test_files_shares_and_cascade(uint32_t alice_id, uint32_t bob_id,
     assert(db_delete_share(fa1_id, bob_id) == DB_ERR_NOT_FOUND);
     assert(count_all_shares_raw() == 0);
 
-    /* Charlie's list is now empty */
+    /* Charlie's list in "/" still contains bob's fb1 */
     assert(db_list_files_for_user(charlie_id, "/", &entries, &count) == DB_OK);
-    assert(count == 0);
-    assert(entries == NULL);
+    assert(count == 1);
+    assert(entries[0].file_id == fb1_id);
+    assert(entries[0].perm == DB_PERM_R);
+    free(entries);
 }
 
 int main(void)

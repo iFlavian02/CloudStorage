@@ -453,19 +453,15 @@ int db_list_files_for_user(uint32_t user_id, const char *dir_path,
     static const char *const kSql =
         "SELECT f.id, f.owner_id, u.username, f.filename, f.dir_path,"
         "       f.orig_size, f.block_size, f.hash_b0, f.hash_b1, f.hash_b2, f.hash_bp,"
-        "       3 AS perm, f.created_at "
+        "       CASE "
+        "           WHEN f.owner_id = ?1 THEN 3 "
+        "           ELSE COALESCE((SELECT s.permission FROM shares s "
+        "                          WHERE s.file_id = f.id AND s.target_user_id = ?1), 1) "
+        "       END AS perm, f.created_at "
         "FROM files f "
         "JOIN users u ON u.id = f.owner_id "
-        "WHERE f.owner_id = ?1 AND (?2 = '' OR f.dir_path = ?2) "
-        "UNION ALL "
-        "SELECT f.id, f.owner_id, u.username, f.filename, f.dir_path,"
-        "       f.orig_size, f.block_size, f.hash_b0, f.hash_b1, f.hash_b2, f.hash_bp,"
-        "       s.permission AS perm, f.created_at "
-        "FROM shares s "
-        "JOIN files f ON f.id = s.file_id "
-        "JOIN users u ON u.id = f.owner_id "
-        "WHERE s.target_user_id = ?1 AND f.owner_id != ?1 AND (?2 = '' OR f.dir_path = ?2) "
-        "ORDER BY 1 ASC;";
+        "WHERE (?2 = '' OR f.dir_path = ?2) "
+        "ORDER BY f.id ASC;";
 
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(g_db, kSql, -1, &stmt, NULL) != SQLITE_OK) {
@@ -641,7 +637,7 @@ int db_get_permission(uint32_t user_id, uint32_t file_id)
         "SELECT CASE "
         "    WHEN f.owner_id = ?1 THEN 3 "
         "    ELSE COALESCE((SELECT s.permission FROM shares s "
-        "                   WHERE s.file_id = f.id AND s.target_user_id = ?1), 0) "
+        "                   WHERE s.file_id = f.id AND s.target_user_id = ?1), 1) "
         "END "
         "FROM files f "
         "WHERE f.id = ?2;";
