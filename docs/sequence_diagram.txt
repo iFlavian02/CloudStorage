@@ -1,105 +1,112 @@
-title Personal Cloud Storage (PCSP v1) - Arhitectura si Delegarea Worker-ilor
+title Personal Cloud Storage (PCSP v1 over TLS) - Arhitectura Completa si Flux Sesiune
 
 actor Utilizator
 participant "GTK 3 UI Thread\n(gui_main.c)" as UI
-participant "Client Worker\n(pthread detached)" as CW
-participant "Net Client\n(PcsClient + lock)" as NC
-participant "Server Main\n(accept loop)" as SM
-participant "Server Worker #1\n(client_thread_fn)" as SW1
-participant "Server Worker #2\n(client_thread_fn)" as SW2
+participant "Client Worker\n(net_client.c)" as CW
+participant "Server Main\n(accept + SSL_CTX)" as SM
+participant "Server Worker\n(client_handler.c)" as SW
+participant "SQLite 3 + Session\n(db.c, session.c)" as DB
+participant "Storage XOR + Crypto\n(storage.c, crypto.c)" as ST
 
-== 1. Conectare TCP si Delegare Server Worker ==
-Utilizator->UI: Apasa "Connect" (127.0.0.1:8080)
-UI->CW: alloc_task(TASK_CONNECT) + launch_task()\n[state_lock: active_workers++]
+== 1. Conectare TCP + TLS Handshake ==
+Utilizator->UI: Apasa "Connect" (host:8080)
+UI->CW: alloc_task(TASK_CONNECT) + launch_task()
 activate CW
-CW->NC: pcs_client_connect(host, port)
-activate NC
-NC->SM: TCP connect()
-SM->SW1: calloc(ClientContext) + pthread_create + pthread_detach
-activate SW1
-NC-->CW: rc = 0 (connected = 1)
-deactivate NC
-CW->UI: g_idle_add(on_task_complete, TaskResult)\n[state_lock: active_workers--]
+CW->SM: TCP connect()
+SM->SW: calloc(ClientContext) + pthread_detach()
+activate SW
+CW<->SW: SSL_connect() <-> SSL_accept() [TLS 1.2+/1.3, verify certs/server.crt]
+CW->UI: g_idle_add(on_task_complete: STATUS_OK)
 deactivate CW
-UI-->Utilizator: Consola: CONNECT -> STATUS_OK
+UI-->Utilizator: Consola: CONNECT -> STATUS_OK (TLS)
 
 == 2. Scenariu Esec: CMD_LIST fara Autentificare ==
 Utilizator->UI: Apasa "Test CMD_LIST (fara Login)"
 UI->CW: launch_task(TASK_LIST)
 activate CW
-CW->NC: pcs_cmd_list("/") [lock client->lock]
-NC->SW1: Frame(v=0x01, CMD_LIST, "/")
-SW1->SW1: Verificare globala: !ctx->authenticated
-SW1-->NC: RESP_GENERIC(ERR_UNAUTHORIZED 0x0200, "Autentificare necesara")
-NC-->CW: resp.status = ERR_UNAUTHORIZED
+CW->SW: TLS Frame(CMD_LIST, "/")
+SW->SW: !ctx->authenticated
+SW-->CW: RESP_GENERIC(ERR_UNAUTHORIZED 0x0200)
 CW->UI: g_idle_add(on_task_complete)
 deactivate CW
 UI-->Utilizator: Consola (rosu): ERR_UNAUTHORIZED
 
-== 3. Login si Concurenta Multi-Client ==
-par Client #1 (UI) si Client #2 (paralel)
-  Utilizator->UI: Apasa "Login" (user_a, parola)
-  UI->CW: launch_task(TASK_LOGIN)
-  activate CW
-  CW->NC: pcs_cmd_login("user_a", ...)
-  NC->SW1: Frame(CMD_LOGIN)
-  SW1->SW1: Genereaza token 32 hex (/dev/urandom)\nauthenticated = 1
-  SW1-->NC: STATUS_OK [str token][str ack]
-  NC-->CW: Salveaza token in PcsClient
-  CW->UI: g_idle_add() -> comuta GtkStack pe "dashboard"
-  deactivate CW
-else Client #2 conectat simultan
-  SM->SW2: Client #2 connect -> pthread_detach(SW2)
-  activate SW2
-  SW2->SW2: Sesiune izolata in propriul ClientContext
-  deactivate SW2
-end
+== 3. Register / Login PBKDF2 + Auto-Refresh LIST ==
+Utilizator->UI: Apasa "Login" (ana, parola)
+UI->CW: launch_task(TASK_LOGIN)
+activate CW
+CW->SW: TLS Frame(CMD_LOGIN, user, pass)
+SW->DB: db_get_user_by_name("ana")
+DB-->SW: DbUser(salt, pass_hash)
+SW->ST: crypto_verify_password() [PBKDF2 100k, constant-time]
+ST-->SW: valid = 1
+SW->DB: session_create(user_id, "ana") -> token[32 hex]
+SW-->CW: STATUS_OK [str token][str ack]
+CW->UI: g_idle_add() -> comuta pe "dashboard" + auto CMD_LIST("/")
+deactivate CW
 
-== 4. Upload in 3 Etape (atomic sub client->lock) ==
+UI->CW: launch_task(TASK_LIST, "/")
+activate CW
+CW->SW: TLS Frame(CMD_LIST, token, "/")
+SW->DB: db_list_files_for_user(user_id, "/")
+SW->ST: storage_verify_file() pentru fiecare fisier
+SW-->CW: STATUS_OK [u32 count][entries + healthy_blocks]
+CW->UI: g_idle_add() -> populeaza GtkTreeView (6 coloane)
+deactivate CW
+
+== 4. Upload Multi-Chunk Criptat (AES-256-GCM + XOR 4 noduri) ==
 Utilizator->UI: Apasa "Upload File" (GtkFileChooserDialog)
-UI->CW: launch_task(TASK_UPLOAD_DEMO)
+UI->UI: Dezactiveaza butoanele de transfer
+UI->CW: launch_task(TASK_UPLOAD, filepath)
 activate CW
-CW->NC: pcs_cmd_upload_demo(filepath)
-activate NC
-note over NC: Mentine client->lock pe toate cele 3 cadre
-NC->SW1: CMD_UPLOAD_INIT(tok, name, size, sha256)
-SW1-->NC: STATUS_OK(transfer_id=1000, chunk_size=32768)
-NC->SW1: CMD_UPLOAD_CHUNK(tok, tid=1000, idx=0, bytes)
-SW1-->NC: STATUS_OK("ACK [CMD_UPLOAD_CHUNK]")
-NC->SW1: CMD_UPLOAD_FINISH(tok, tid=1000)
-SW1-->NC: STATUS_OK(file_id=1, "ACK [CMD_UPLOAD_FINISH]")
-deactivate NC
-CW->UI: g_idle_add() -> adauga rand in GtkTreeView
+CW->CW: crypto_sha256_file(filepath)
+CW->SW: CMD_UPLOAD_INIT(tok, name, size, sha256)
+SW->SW: Deschide storage/tmp/up_<cid>_<tid>.tmp (0600)
+SW-->CW: STATUS_OK(transfer_id, chunk_size=32768)
+loop Pentru fiecare chunk (32 KiB)
+  CW->SW: CMD_UPLOAD_CHUNK(tok, tid, idx, raw_bytes)
+  SW-->CW: STATUS_OK
+  CW->UI: g_idle_add(on_progress_update) -> GtkProgressBar
+end
+CW->SW: CMD_UPLOAD_FINISH(tok, tid)
+SW->ST: Verifica size + SHA-256 + crypto_aes_gcm_encrypt(master_key)
+SW->DB: db_insert_file() -> file_id
+SW->ST: storage_save_file(file_id) -> node_0..2 + node_parity (atomic)
+SW->DB: db_update_file_blocks(block_size, hash_b0..bp)
+SW->SW: unlink(tmp_path)
+SW-->CW: STATUS_OK(file_id, ack)
+CW->UI: g_idle_add() -> reactiveaza butoanele + auto CMD_LIST("/")
 deactivate CW
 
-== 5. Share: Esec (file_id=0) si Succes (RW) ==
-Utilizator->UI: Apasa "Share" cu file_id=0
-UI->CW: launch_task(TASK_SHARE, fid=0)
-activate CW
-CW->NC: pcs_cmd_share(fid=0, "user_b", R)
-NC->SW1: Frame(CMD_SHARE)
-SW1-->NC: ERR_BAD_PARAMS(0x0102, "file_id > 0")
-CW->UI: g_idle_add() -> Consola (rosu)
-deactivate CW
+== 5. Share, Recover XOR si Download Multi-Chunk ==
+Utilizator->UI: Share(file_id, "ion", R)
+UI->CW: launch_task(TASK_SHARE)
+CW->SW: CMD_SHARE(tok, file_id, "ion", perm=1)
+SW->DB: db_get_permission == OWNER -> db_upsert_share()
+SW-->CW: STATUS_OK
 
-Utilizator->UI: Apasa "Share" cu file_id=1, target="user_b", perm=RW
-UI->CW: launch_task(TASK_SHARE, fid=1)
+Utilizator->UI: Download(file_id) -> GtkFileChooserDialog (SAVE)
+UI->CW: launch_task(TASK_DOWNLOAD, file_id, save_path)
 activate CW
-CW->NC: pcs_cmd_share(fid=1, "user_b", RW)
-NC->SW1: Frame(CMD_SHARE)
-SW1-->NC: STATUS_OK("ACK [CMD_SHARE]: perm=RW")
-CW->UI: g_idle_add() -> Consola (verde)
+CW->SW: CMD_DOWNLOAD_INIT(tok, file_id)
+SW->DB: db_get_file() + db_get_permission >= 1
+SW->ST: storage_load_file() [auto-recover XOR daca 1 nod corupt] + decrypt AES-GCM + SHA-256
+SW-->CW: STATUS_OK [name, orig_size, total_chunks, sha256]
+loop idx = 0 .. total_chunks - 1
+  CW->SW: CMD_DOWNLOAD_CHUNK(tok, file_id, idx)
+  SW-->CW: STATUS_OK [idx, raw_bytes]
+  CW->UI: g_idle_add(on_progress_update) -> GtkProgressBar
+end
+CW->CW: Verifica SHA-256 fisier salvat local
+CW->UI: g_idle_add(on_task_complete: STATUS_OK)
 deactivate CW
 
 == 6. Deconectare Curata (CMD_LOGOUT) ==
 Utilizator->UI: Apasa "Logout"
 UI->CW: launch_task(TASK_LOGOUT)
-activate CW
-CW->NC: pcs_cmd_logout(token)
-NC->SW1: Frame(CMD_LOGOUT, token)
-SW1-->NC: STATUS_OK("sesiune inchisa")
-SW1->SW1: free(buffers), close(fd), free(ctx)
-deactivate SW1
-NC->NC: disconnect_locked()
-CW->UI: g_idle_add() -> revine pe pagina "login"
-deactivate CW
+CW->SW: CMD_LOGOUT(token)
+SW->DB: session_remove(token)
+SW-->CW: STATUS_OK("sesiune inchisa")
+SW->SW: abort_upload(), free_download(), SSL_shutdown(), close(fd)
+deactivate SW
+CW->UI: g_idle_add() -> goleste tabelul si revine pe "login"

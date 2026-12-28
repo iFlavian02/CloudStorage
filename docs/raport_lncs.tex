@@ -15,6 +15,7 @@
 \usepackage{tabularx}
 \usepackage{array}
 \usepackage{amsmath}
+\usepackage{amssymb}
 \usepackage{float}
 \usepackage[section]{placeins}
 \usepackage[table]{xcolor}
@@ -27,7 +28,7 @@
 
 \begin{document}
 
-\title{Personal Cloud Storage: Arhitectură Client-Server Concurentă și Protocolul Binar PCSP v1}
+\title{Personal Cloud Storage: Sistem Client-Server Securizat cu TLS, Criptare AES-256-GCM, Persistență SQLite și Redundanță XOR}
 \titlerunning{Personal Cloud Storage --- Protocolul PCSP v1}
 
 \author{Ilie Flavian}
@@ -41,13 +42,14 @@
 \section{Introducere}
 % ============================================================================
 
-Partajarea de fișiere între dispozitive diferite sau între membrii unei familii este adesea incomodă, deoarece aplicațiile uzuale de mesagerie impun limite de dimensiune și nu oferă o organizare dedicată.
+Partajarea și păstrarea în siguranță a fișierelor între dispozitive diferite sau între membrii unei echipe sunt adesea incomode: aplicațiile uzuale de mesagerie impun limite de dimensiune, nu oferă control granular al accesului și nu garantează protecția datelor pe disc sau toleranța la defecte de stocare.
 
-Obiectivul proiectului \emph{Personal Cloud Storage} este realizarea unei aplicații client-server care să permită stocarea, organizarea și partajarea ușoară a fișierelor între utilizatori, urmărind trei direcții principale:
+Obiectivul proiectului \emph{Personal Cloud Storage} este realizarea unei aplicații client-server complete în C11 care permite stocarea criptată, organizarea, partajarea controlată și recuperarea fișierelor între utilizatori, urmărind patru direcții principale:
 \begin{itemize}
-    \item comunicare rapidă și fiabilă printr-un protocol binar propriu (\textbf{PCSP v1});
-    \item deservirea simultană (concurentă) a mai multor clienți;
-    \item validarea strictă a comenzilor și a integrității datelor transferate.
+    \item comunicare rapidă, fiabilă și criptată prin protocolul binar propriu \textbf{PCSP v1} peste \textbf{TLS 1.2+/1.3};
+    \item deservirea concurentă a mai multor clienți și sesiuni simultane ale aceluiași utilizator;
+    \item securitate completă: parole protejate cu \textbf{PBKDF2-HMAC-SHA256}, fișiere criptate \emph{at-rest} cu \textbf{AES-256-GCM}, verificare de integritate \textbf{SHA-256} și control de acces (ACL) în \textbf{SQLite 3};
+    \item toleranță la defecte prin stocare distribuită cu redundanță \textbf{XOR (3 blocuri de date + 1 bloc de paritate)} și reconstrucție automată a unui nod corupt sau lipsă.
 \end{itemize}
 
 % ============================================================================
@@ -55,10 +57,11 @@ Obiectivul proiectului \emph{Personal Cloud Storage} este realizarea unei aplica
 % ============================================================================
 
 \begin{itemize}
-    \item \textbf{C11 și POSIX Sockets} \cite{iso_c11,posix2017,stevens2003,beej}: aplicația este implementată în C11 folosind API-ul standard de socluri (\code{socket}, \code{bind}, \code{listen}, \code{accept}). Alegerea C11 oferă control direct asupra memoriei și a formatului binar al mesajelor, fără costul unui parser textual.
-    \item \textbf{TCP} \cite{rfc9293}: protocolul de transport ales în locul UDP, deoarece transferul de fișiere și comenzile de control necesită livrare fiabilă, în ordine și fără pierderi de pachete.
-    \item \textbf{POSIX Threads (\code{pthread})} \cite{posix2017}: asigură concurența --- serverul alocă un thread separat pentru fiecare client conectat, iar clientul execută operațiile de rețea pe thread-uri secundare pentru a nu bloca interfața.
-    \item \textbf{GTK 3} \cite{gtk3docs}: oferă interfața grafică a clientului (autentificare, listă de fișiere, butoane de acțiune și consolă de logare a mesajelor de protocol).
+    \item \textbf{C11 și POSIX Sockets} \cite{iso_c11,posix2017,stevens2003,beej}: aplicația este implementată exclusiv în C11 (\code{-std=c11 -Wall -Wextra -Wpedantic}) folosind API-ul standard de socluri (\code{socket}, \code{bind}, \code{listen}, \code{accept}, \code{getaddrinfo}), oferind control direct asupra memoriei și a cadrelor binare.
+    \item \textbf{TCP și TLS 1.2+/1.3 (OpenSSL 3.x)} \cite{rfc9293,rfc8446,openssl3,nist_gcm}: peste transportul fiabil TCP rulează un canal TLS cu versiune minimă \code{TLS1_2_VERSION} și verificare X.509 (\code{SSL_VERIFY_PEER}). Biblioteca OpenSSL \code{libcrypto} asigură și operațiile criptografice EVP: \textbf{AES-256-GCM}, \textbf{PBKDF2-HMAC-SHA256} (100\,000 iterații), \textbf{SHA-256}, generare CSPRNG (\code{RAND_bytes}), comparare în timp constant (\code{CRYPTO_memcmp}) și ștergerea sigură a memoriei sensibile (\code{OPENSSL_cleanse}).
+    \item \textbf{SQLite 3 (\code{libsqlite3})} \cite{sqlite3}: asigură persistența utilizatorilor, a metadatelor fișierelor și a permisiunilor de partajare în \code{storage/pcs.db}, cu \code{PRAGMA foreign_keys = ON}, modul \code{WAL}, \code{SQLITE_OPEN_FULLMUTEX} și exclusiv \emph{prepared statements} (\code{sqlite3_prepare_v2} + \code{sqlite3_bind_*}) pentru eliminarea riscului de SQL injection.
+    \item \textbf{POSIX Threads (\code{pthread})} \cite{posix2017}: serverul alocă un thread detașat per client, sincronizând accesul la baza de date, registrul global de sesiuni, logare și contoarele de transfer cu \code{pthread_mutex_t}. Clientul execută operațiile de rețea și transferurile multi-chunk pe thread-uri secundare pentru a păstra interfața responsivă.
+    \item \textbf{GTK 3} \cite{gtk3docs}: oferă interfața grafică a clientului (autentificare, tabel dinamic de fișiere cu 6 coloane, dialoguri de selecție/salvare, bară de progres \code{GtkProgressBar} actualizată thread-safe prin \code{g_idle_add()} și consolă colorată de protocol).
 \end{itemize}
 
 % ============================================================================
@@ -68,39 +71,56 @@ Obiectivul proiectului \emph{Personal Cloud Storage} este realizarea unei aplica
 Aplicația urmează arhitectura \textbf{Client--Server} și este organizată în trei module distincte:
 
 \begin{itemize}
-    \item \textbf{Modulul comun (\code{common/})}: definește protocolul PCSP v1 și funcțiile de citire/scriere exactă pe fluxul TCP, asigurând transmiterea și recepția completă a fiecărui cadru.
-    \item \textbf{Serverul (\code{server/})}: deschide un soclu TCP și așteaptă conexiuni într-o buclă \code{accept()}. Pentru fiecare client nou, creează un thread detașat cu propria stare de sesiune (autentificat/neautentificat, token, transfer activ), astfel încât clienții nu se blochează între ei. Thread-ul validează cererile și trimite răspunsurile aferente.
-    \item \textbf{Clientul (\code{client/})}: separă interfața grafică (GTK~3) de rețea. La apăsarea unui buton, interfața pornește un thread \emph{worker} care trimite comanda prin TCP și așteaptă răspunsul serverului, actualizând apoi fereastra prin \code{g_idle_add()} fără a o bloca.
+    \item \textbf{Modulul comun (\code{common/})}:
+    \begin{itemize}
+        \item \code{protocol.h/.c}: definește formatul cadrelor PCSP v1, cele 15 opcode-uri, codurile de status și funcțiile de serializare/deserializare \emph{big-endian};
+        \item \code{transport.h/.c}: abstracția \code{PcspConn} (\code{fd} + \code{SSL *}) cu citire/scriere exactă peste TLS sau TCP brut (tratând \code{EINTR}, \code{SSL_ERROR_WANT_READ/WRITE}) și funcțiile \code{tls_create_server_ctx} / \code{tls_create_client_ctx};
+        \item \code{crypto.h/.c}: utilitare criptografice (CSPRNG, SHA-256 pe buffer și fișier, PBKDF2, AES-256-GCM și gestionarea cheii master în \code{storage/master.key} cu permisiuni \code{0600}).
+    \end{itemize}
+    \item \textbf{Serverul (\code{server/})}:
+    \begin{itemize}
+        \item \code{main.c}: încarcă \code{SSL_CTX} din \code{certs/server.crt} și \code{certs/server.key}, inițializează directorul \code{storage/}, cheia master și baza SQLite, rulează bucla \code{accept()} și eliberează curat toate resursele la \code{SIGINT}/\code{SIGTERM};
+        \item \code{session.h/.c}: registru global de sesiuni protejat de \code{pthread_mutex_t} care mapează token-uri de 32 de caractere hex la \code{(user_id, username)} (permițând autentificarea simultană a aceluiași cont de pe mai multe dispozitive), plus structurile \code{ServerState} și \code{ClientContext};
+        \item \code{db.h/.c}: stratul de persistență SQLite 3 (utilizatori, fișiere, hash-uri de blocuri și permisiuni ACL);
+        \item \code{storage.h/.c}: motorul de stocare redundantă XOR pe 4 directoare (\code{node_0}, \code{node_1}, \code{node_2}, \code{node_parity}) cu scriere atomică via \code{storage/tmp/};
+        \item \code{client_handler.c}: realizează handshake-ul TLS (\code{SSL_accept}), implementează complet cele 15 comenzi și curăță automat fișierele temporare de upload și bufferele de download la deconectare.
+    \end{itemize}
+    \item \textbf{Clientul (\code{client/})}:
+    \begin{itemize}
+        \item \code{net_client.h/.c}: gestionează conexiunea TLS verificată, diagnosticul detaliat al erorilor de conectare (\code{last_error}), deserializarea listei de fișiere (\code{PcsFileEntry}) și transferurile complete multi-chunk (\code{pcs_upload_file}, \code{pcs_download_file}) cu callback de progres și verificare SHA-256;
+        \item \code{gui_main.c}: interfața GTK~3 fără date demo hardcodate, cu tabel de 6 coloane (\code{ID}, \code{Nume fișier}, \code{Dimensiune}, \code{Proprietar}, \code{Permisiuni}, \code{Redundanță}), bară de progres, \emph{auto-refresh} după operații de modificare și dezactivarea butoanelor de acțiune pe durata unui transfer activ.
+    \end{itemize}
 \end{itemize}
 
-Arhitectura proceselor și mecanismul de concurență sunt ilustrate în Figura~\ref{fig:arch}, iar fluxul complet al unei sesiuni este prezentat în diagrama de secvență din Figura~\ref{fig:seq} (sursa pentru \emph{sequencediagram.org} se află în \code{docs/sequence_diagram.txt}).
+Arhitectura proceselor, straturile interne și sincronizarea concurentă sunt ilustrate în Figura~\ref{fig:arch}, iar fluxul complet al unei sesiuni TLS este prezentat în diagrama de secvență din Figura~\ref{fig:seq} (sursa pentru \emph{sequencediagram.org} se află în \code{docs/sequence_diagram.txt}).
 
 \begin{figure}[H]
 \centering
 \resizebox{\textwidth}{!}{%
 \begin{tikzpicture}[
-    node distance=5.5mm and 9mm,
+    node distance=5mm and 8mm,
     box/.style={draw=blue!50!black, rounded corners=3pt, align=center, font=\scriptsize, fill=cyan!8, inner sep=4pt, minimum height=7mm},
     mbox/.style={draw=blue!70!black, rounded corners=3pt, align=center, font=\scriptsize\bfseries, fill=blue!18, text=blue!90!black, inner sep=5pt},
     sbox/.style={draw=teal!70!black, rounded corners=3pt, align=center, font=\scriptsize\bfseries, fill=teal!18, text=teal!90!black, inner sep=5pt},
     swork/.style={draw=teal!60!black, rounded corners=3pt, align=center, font=\scriptsize, fill=green!10, inner sep=4pt, minimum height=7mm},
+    store/.style={draw=violet!70!black, rounded corners=3pt, align=center, font=\scriptsize, fill=violet!10, text=violet!90!black, inner sep=4pt},
     mtx/.style={draw=orange!80!black, dashed, rounded corners=3pt, align=center, font=\tiny, fill=orange!18, text=orange!90!black, inner sep=3pt},
     arr/.style={-{Stealth[length=2mm]}, semithick, blue!70!black},
     sarr/.style={-{Stealth[length=2mm]}, semithick, teal!70!black},
     darr/.style={-{Stealth[length=2mm]}, semithick, dashed, orange!80!black}
 ]
 % Client side
-\node[mbox] (ui) {GTK 3 Main Thread\\(\code{gui_main.c})};
-\node[box, below=of ui] (launch) {\code{alloc_task()} + \code{launch_task()}\\(\code{TaskArg}, \code{active_workers++})};
+\node[mbox] (ui) {GTK 3 Main Thread\\(\code{gui_main.c}, \code{GtkProgressBar})};
+\node[box, below=of ui] (launch) {\code{alloc_task()} + \code{launch_task()}\\(\code{TaskArg}, dezactivare butoane)};
 \node[box, below=of launch] (cwork) {Client Worker Threads\\(\code{worker_thread_fn}, detached)};
-\node[box, below=of cwork] (net) {\code{net_client.c}\\(\code{PcsClient} + \code{client->lock})};
-\node[mtx, left=6mm of launch] (slock) {\code{state_lock} +\\\code{workers_done_cond}};
-\node[box, left=6mm of ui] (idle) {\code{g_idle_add()}\\(\code{on_task_complete})};
+\node[box, below=of cwork] (net) {\code{net_client.c} (\code{PcspConn} + \code{SSL*})\\upload/download multi-chunk + SHA-256};
+\node[mtx, left=5mm of launch] (slock) {\code{state_lock} +\\\code{workers_done_cond}};
+\node[box, left=5mm of ui] (idle) {\code{g_idle_add()}\\(\code{on_task_complete},\\\code{on_progress_update})};
 
 \draw[arr] (ui) -- node[right, font=\tiny] {click} (launch);
 \draw[arr] (launch) -- node[right, font=\tiny] {\code{pthread_create}} (cwork);
 \draw[arr] (cwork) -- (net);
-\draw[darr] (cwork.west) -| node[pos=0.25, below, font=\tiny] {\code{TaskResult}} (idle.south);
+\draw[darr] (cwork.west) -| node[pos=0.25, below, font=\tiny] {rezultat / progres} (idle.south);
 \draw[arr] (idle) -- (ui);
 \draw[darr] (launch) -- (slock);
 \draw[darr] (cwork.west) -- ++(-4mm,0) |- (slock.south);
@@ -110,25 +130,27 @@ Arhitectura proceselor și mecanismul de concurență sunt ilustrate în Figura~
 \end{scope}
 
 % Server side
-\node[sbox, right=28mm of ui] (smain) {Server Main Thread\\(\code{accept()} loop, \code{g_running})};
-\node[swork, below=of smain] (sw1) {Server Worker \#1\\(\code{client_thread_fn})\\(\code{ClientContext} + buffere)};
-\node[swork, below=of sw1] (sw2) {Server Worker \#N\\(\code{client_thread_fn})\\(\code{ClientContext} + buffere)};
-\node[mtx, below=of sw2] (smtx) {\code{g_log_mutex} (\code{server_log})\\\code{g_id_mutex} (\code{transfer/file_id})};
+\node[sbox, right=26mm of ui] (smain) {Server Main Thread\\(\code{accept()}, \code{SSL_CTX}, \code{ServerState})};
+\node[swork, below=of smain] (sw1) {Server Worker \#1 (\code{SSL_accept})\\(\code{client_thread_fn}, \code{ClientContext})};
+\node[swork, below=of sw1] (sw2) {Server Worker \#N (\code{SSL_accept})\\(\code{client_thread_fn}, \code{ClientContext})};
+\node[store, below=of sw2] (db) {\code{db.c}: SQLite 3 (\code{pcs.db}, WAL)\\+ \code{session.c} (registru global)};
+\node[store, below=4.5mm of db] (xor) {\code{storage.c} + \code{crypto.c}\\AES-256-GCM + XOR (\code{node_0..2}, \code{parity})};
 
 \draw[sarr] (smain) -- node[right, font=\tiny] {\code{pthread_create + detach}} (sw1);
-\draw[darr] (smain.east) -- ++(5mm,0) |- (sw2.east);
-\draw[darr] (sw1.east) -- ++(3mm,0) |- (smtx.east);
-\draw[darr] (sw2) -- (smtx);
+\draw[darr] (smain.east) -- ++(4mm,0) |- (sw2.east);
+\draw[sarr] (sw1.east) -- ++(6mm,0) |- (db.east);
+\draw[sarr] (sw2) -- (db);
+\draw[sarr] (db) -- (xor);
 
 \begin{scope}[on background layer]
-\node[draw=teal!60!black, rounded corners=4pt, fill=teal!5, fit=(smain)(sw1)(sw2)(smtx), inner sep=6pt, label={[font=\scriptsize\bfseries, text=teal!70!black]above:Proces Server (\code{pcs_server})}] (sgrp) {};
+\node[draw=teal!60!black, rounded corners=4pt, fill=teal!5, fit=(smain)(sw1)(sw2)(db)(xor), inner sep=6pt, label={[font=\scriptsize\bfseries, text=teal!70!black]above:Proces Server (\code{pcs_server})}] (sgrp) {};
 \end{scope}
 
 % Network link
-\draw[arr, <->, thick, red!75!black] (net.east) -- ++(12mm,0) |- node[pos=0.25, right, font=\scriptsize\bfseries, align=center, fill=red!8, draw=red!60!black, rounded corners=2pt, inner sep=2.5pt, text=red!80!black] {TCP Stream\\PCSP v1\\(cadre binare)} (sw1.west);
+\draw[arr, <->, thick, red!75!black] (net.east) -- ++(11mm,0) |- node[pos=0.25, right, font=\scriptsize\bfseries, align=center, fill=red!8, draw=red!60!black, rounded corners=2pt, inner sep=2.5pt, text=red!80!black] {TLS 1.2+/1.3\\peste TCP\\PCSP v1} (sw1.west);
 \end{tikzpicture}%
 }
-\caption{Arhitectura aplicației și delegarea thread-urilor \emph{worker} în client și server.}
+\caption{Arhitectura completă a aplicației: transport TLS, thread-uri \emph{worker}, SQLite 3 și motorul de stocare criptată XOR.}
 \label{fig:arch}
 \end{figure}
 
@@ -144,58 +166,96 @@ Arhitectura proceselor și mecanismul de concurență sunt ilustrate în Figura~
     rmsg/.style={-{Stealth[length=2mm]}, semithick, dashed, orange!80!black}
 ]
 \node[lifeline, fill=blue!16, draw=blue!65!black, text=blue!90!black] (ui) at (0,0) {GTK 3 UI\\(\code{gui_main})};
-\node[lifeline, fill=cyan!16, draw=cyan!65!black, text=cyan!90!black] (cw) at (2.7,0) {Client Worker\\(\code{pthread})};
-\node[lifeline, fill=violet!14, draw=violet!60!black, text=violet!90!black] (nc) at (5.4,0) {\code{net_client}\\(\code{lock})};
-\node[lifeline, fill=teal!16, draw=teal!65!black, text=teal!90!black] (sm) at (8.1,0) {Server Main\\(\code{accept})};
-\node[lifeline, fill=green!16, draw=green!55!black, text=green!70!black] (sw) at (10.8,0) {Server Worker\\(\code{pthread})};
+\node[lifeline, fill=cyan!16, draw=cyan!65!black, text=cyan!90!black] (cw) at (2.8,0) {Client Worker\\(\code{net_client})};
+\node[lifeline, fill=teal!16, draw=teal!65!black, text=teal!90!black] (sw) at (6.4,0) {Server Worker\\(\code{TLS + handler})};
+\node[lifeline, fill=violet!14, draw=violet!60!black, text=violet!90!black] (db) at (9.6,0) {SQLite 3 +\\Storage XOR};
 
-\foreach \x in {0,2.7,5.4,8.1,10.8} {
-    \draw[gray!50, densely dashed] (\x,-0.5) -- (\x,-12.9);
+\foreach \x in {0,2.8,6.4,9.6} {
+    \draw[gray!50, densely dashed] (\x,-0.5) -- (\x,-14.3);
 }
 
 % Phase 1
-\node[phase, anchor=west] at (-1.05,-0.9) {1. Conectare};
-\draw[msg] (0,-1.45) -- node[lbl] {\code{launch_task(CONNECT)}} (2.7,-1.45);
-\draw[msg] (2.7,-2.0) -- node[lbl] {\code{pcs_client_connect()}} (5.4,-2.0);
-\draw[msg] (5.4,-2.55) -- node[lbl] {TCP \code{connect()}} (8.1,-2.55);
-\draw[msg] (8.1,-3.1) -- node[lbl] {\code{ClientContext} + detach} (10.8,-3.1);
-\draw[rmsg] (2.7,-3.65) -- node[lbl] {\code{g_idle_add(OK)}} (0,-3.65);
+\node[phase, anchor=west] at (-1.05,-0.9) {1. Conectare TLS};
+\draw[msg] (0,-1.45) -- node[lbl] {\code{launch_task(CONNECT)}} (2.8,-1.45);
+\draw[msg] (2.8,-2.0) -- node[lbl] {TCP \code{connect()} + \code{SSL_connect()} (verify CA)} (6.4,-2.0);
+\draw[rmsg] (6.4,-2.55) -- node[lbl] {\code{SSL_accept()} OK (TLSv1.3)} (2.8,-2.55);
+\draw[rmsg] (2.8,-3.1) -- node[lbl] {\code{g_idle_add(OK)}} (0,-3.1);
 
 % Phase 2
-\node[phase, anchor=west] at (-1.05,-4.2) {2. Comandă fără Login};
-\draw[msg] (0,-4.75) -- node[lbl] {\code{launch_task(LIST)}} (2.7,-4.75);
-\draw[msg] (2.7,-5.3) -- node[lbl] {\code{CMD_LIST} (neautentificat)} (10.8,-5.3);
-\draw[rmsg] (10.8,-5.85) -- node[lbl] {\code{ERR_UNAUTHORIZED (0x0200)}} (2.7,-5.85);
-\draw[rmsg] (2.7,-6.4) -- node[lbl] {\code{g_idle_add(ERR)}} (0,-6.4);
+\node[phase, anchor=west] at (-1.05,-3.65) {2. Autentificare PBKDF2 și Auto-List};
+\draw[msg] (0,-4.2) -- node[lbl] {\code{CMD_LOGIN(user, pass)}} (6.4,-4.2);
+\draw[msg] (6.4,-4.75) -- node[lbl] {\code{db_get_user} + \code{PBKDF2} + \code{session_create}} (9.6,-4.75);
+\draw[rmsg] (6.4,-5.3) -- node[lbl] {\code{STATUS_OK(token[32], ack)}} (0,-5.3);
+\draw[msg] (0,-5.85) -- node[lbl] {auto \code{CMD_LIST("/")}} (6.4,-5.85);
+\draw[rmsg] (6.4,-6.4) -- node[lbl] {\code{[u32 cnt][entries + healthy_blocks]}} (0,-6.4);
 
 % Phase 3
-\node[phase, anchor=west] at (-1.05,-6.95) {3. Autentificare};
-\draw[msg] (0,-7.5) -- node[lbl] {\code{launch_task(LOGIN)}} (2.7,-7.5);
-\draw[msg] (2.7,-8.05) -- node[lbl] {\code{CMD_LOGIN(user, pass)}} (10.8,-8.05);
-\draw[rmsg] (10.8,-8.6) -- node[lbl] {\code{STATUS_OK(token[32], ack)}} (2.7,-8.6);
-\draw[rmsg] (2.7,-9.15) -- node[lbl] {\code{g_idle_add()} $\rightarrow$ \code{dashboard}} (0,-9.15);
+\node[phase, anchor=west] at (-1.05,-6.95) {3. Upload Multi-Chunk Criptat};
+\draw[msg] (0,-7.5) -- node[lbl] {\code{UPLOAD_INIT(name, size, sha256)}} (6.4,-7.5);
+\draw[msg] (2.8,-8.05) -- node[lbl] {$N \times$ \code{UPLOAD_CHUNK} (32 KiB) $\rightarrow$ \code{storage/tmp/}} (6.4,-8.05);
+\draw[rmsg] (2.8,-8.6) -- node[lbl] {\code{g_idle_add(progress_bar)}} (0,-8.6);
+\draw[msg] (2.8,-9.15) -- node[lbl] {\code{UPLOAD_FINISH(transfer_id)}} (6.4,-9.15);
+\draw[msg] (6.4,-9.7) -- node[lbl] {SHA-256 + AES-256-GCM + DB + 4 blocuri XOR} (9.6,-9.7);
+\draw[rmsg] (6.4,-10.25) -- node[lbl] {\code{STATUS_OK(file_id, ack)}} (0,-10.25);
 
 % Phase 4
-\node[phase, anchor=west] at (-1.05,-9.7) {4. Upload (3 pași)};
-\draw[msg] (0,-10.25) -- node[lbl] {\code{launch_task(UPLOAD)}} (2.7,-10.25);
-\draw[msg] (2.7,-10.8) -- node[lbl] {\code{UPLOAD_INIT} $\rightarrow$ \code{CHUNK} $\rightarrow$ \code{FINISH}} (10.8,-10.8);
-\draw[rmsg] (10.8,-11.35) -- node[lbl] {\code{STATUS_OK(file_id, ack)}} (2.7,-11.35);
+\node[phase, anchor=west] at (-1.05,-10.8) {4. Download / Recuperare XOR};
+\draw[msg] (0,-11.35) -- node[lbl] {\code{DOWNLOAD_INIT(file_id)}} (6.4,-11.35);
+\draw[msg] (6.4,-11.9) -- node[lbl] {ACL $\ge 1$ + \code{storage_load_file} (auto-XOR) + decrypt} (9.6,-11.9);
+\draw[rmsg] (6.4,-12.45) -- node[lbl] {$N \times$ \code{DOWNLOAD_CHUNK} $\rightarrow$ verificare SHA-256 client} (0,-12.45);
 
 % Phase 5
-\node[phase, anchor=west] at (-1.05,-11.85) {5. Deconectare};
-\draw[msg] (0,-12.2) -- node[lbl] {\code{CMD_LOGOUT(token)}} (10.8,-12.2);
-\draw[rmsg] (10.8,-12.7) -- node[lbl] {\code{STATUS_OK} + \code{close(fd)} + \code{free(ctx)}} (0,-12.7);
+\node[phase, anchor=west] at (-1.05,-13.0) {5. Deconectare Curată};
+\draw[msg] (0,-13.55) -- node[lbl] {\code{CMD_LOGOUT(token)}} (6.4,-13.55);
+\draw[rmsg] (6.4,-14.1) -- node[lbl] {\code{session_remove} + \code{SSL_shutdown} + \code{close(fd)}} (0,-14.1);
 \end{tikzpicture}%
 }
-\caption{Diagrama de secvență a interacțiunii client--server și a delegării thread-urilor.}
+\caption{Diagrama de secvență a interacțiunii client--server peste TLS (autentificare, upload criptat, download/recuperare și deconectare).}
 \label{fig:seq}
 \end{figure}
+
+% ============================================================================
+\section{Securitate, Persistență și Redundanță XOR}
+% ============================================================================
+
+\subsection{Securitate în tranzit și în repaus}
+
+\begin{itemize}
+    \item \textbf{Transport TLS:} toate cadrele PCSP v1 circulă prin conexiuni TLS~1.2+/1.3 negociate de OpenSSL. Serverul folosește certificatul X.509 \code{certs/server.crt} și cheia privată \code{certs/server.key} (\code{0600}), iar clientul validează certificatul serverului prin \code{SSL_VERIFY_PEER}.
+    \item \textbf{Autentificare fără parole în clar:} la \code{CMD_REGISTER}, serverul generează un \emph{salt} aleator de 16~octeți (\code{RAND_bytes}) și derivă un hash de 32~octeți prin \textbf{PBKDF2-HMAC-SHA256} (100\,000 de iterații). La \code{CMD_LOGIN}, verificarea se face în timp constant (\code{CRYPTO_memcmp}), iar token-ul de sesiune (32 de caractere hex din 16~octeți CSPRNG) este stocat în registrul global de sesiuni.
+    \item \textbf{Criptare \emph{at-rest} (AES-256-GCM):} cheia master de 256~biți nu este niciodată hardcodată în codul sursă, ci citită din \code{storage/master.key} (generată automat cu permisiuni \code{0600} la prima pornire). Fiecare fișier încărcat este criptat cu un vector de inițializare aleator unic (\code{IV} de 12~octeți), rezultând textul cifrat și tag-ul de autentificare \code{GCM} de 16~octeți. Bufferele cu parole, chei și text clar sunt curățate cu \code{OPENSSL_cleanse}.
+\end{itemize}
+
+\subsection{Persistență și control de acces (SQLite 3)}
+
+Baza de date \code{storage/pcs.db} conține trei tabele relaționale:
+\begin{itemize}
+    \item \code{users(id, username UNIQUE, pass_hash, salt, created_at)};
+    \item \code{files(id, owner_id, filename, dir_path, orig_size, enc_size, block_size, sha256, enc_iv, enc_tag, hash_b0, hash_b1, hash_b2, hash_bp, created_at)};
+    \item \code{shares(file_id, target_user_id, permission IN (1,2))}, cu cheie primară compusă și \code{ON DELETE CASCADE}.
+\end{itemize}
+
+Controlul de acces este aplicat server-side pentru fiecare comandă prin \code{db_get_permission(user_id, file_id)}: \code{3 = Owner} (toate operațiile, inclusiv \code{SHARE}/\code{UNSHARE}), \code{2 = RW} (citire + \code{DELETE}), \code{1 = R} (doar \code{LIST}, \code{DOWNLOAD}, \code{FILE_INFO}, \code{RECOVER}) și \code{0 = None} (\code{ERR_FORBIDDEN}).
+
+\subsection{Motorul de stocare redundantă XOR}
+
+Textul cifrat AES-256-GCM de lungime $L$ octeți este împărțit în 3 blocuri egale de dimensiune $S = \lceil L / 3 \rceil$ (cu completare prin octeți zero pe ultimul bloc dacă $L$ nu este multiplu de 3) și un al patrulea bloc de paritate calculat pe biți:
+\[
+B_p = B_0 \oplus B_1 \oplus B_2.
+\]
+Cele 4 blocuri sunt salvate atomic (scriere în \code{storage/tmp/} urmată de \code{rename()}) sub numele \code{<file_id>.blk} în directoarele \code{storage/node_0}, \code{node_1}, \code{node_2} și \code{node_parity}, iar hash-urile lor SHA-256 (\code{hash_b0..bp}) sunt persistate în SQLite.
+
+La verificare (\code{storage_verify_file}), serverul controlează existența, dimensiunea exactă și hash-ul SHA-256 al fiecărui bloc. Dacă exact un bloc $B_k$ lipsește sau este corupt (stare \code{3/4 Degraded}), \code{storage_recover_file} îl reconstruiește exact prin:
+\[
+B_k = \bigoplus_{i \in \{0,1,2,p\} \setminus \{k\}} B_i,
+\]
+verifică hash-ul blocului reconstruit și îl rescrie atomic pe disc. Funcția \code{storage_load_file} invocă automat această recuperare la descărcare; dacă 2 sau mai multe blocuri sunt simultan corupte, sistemul raportează \code{ERR_INTEGRITY_FAILED}.
 
 % ============================================================================
 \section{Protocolul de Comunicare (PCSP v1)}
 % ============================================================================
 
-\textbf{PCSP v1} este un protocol binar sincron de tip \emph{cerere--răspuns} peste TCP. Fiecare mesaj este trimis sub forma unui cadru compus dintr-un \textbf{antet fix de 8 octeți} (\code{PCSP_HEADER_SIZE}) și un \textbf{payload opțional} de până la \code{PCSP_MAX_PAYLOAD = 65536} octeți (Figura~\ref{fig:frame}).
+\textbf{PCSP v1} este un protocol binar sincron de tip \emph{cerere--răspuns} peste TLS/TCP. Fiecare mesaj este încadrat într-un \textbf{antet fix de 8 octeți} (\code{PCSP_HEADER_SIZE}) urmat de un \textbf{payload opțional} de până la \code{PCSP_MAX_PAYLOAD = 65536} octeți (Figura~\ref{fig:frame}).
 
 \begin{figure}[H]
 \centering
@@ -223,45 +283,40 @@ Arhitectura proceselor și mecanismul de concurență sunt ilustrate în Figura~
 
 \subsection{Constante și tipuri de serializare}
 
-Constantele de bază ale protocolului sunt: \code{PCSP_VERSION = 0x01}, dimensiunea unui chunk \code{PCSP_CHUNK_SIZE = 32768} (32~KiB), lungimea token-ului de sesiune \code{PCSP_TOKEN_LEN = 32} (hex) și dimensiunea maximă a unui fișier la încărcare de 100~MB. Câmpurile din payload folosesc 5 tipuri primitive (toate în ordine \emph{big-endian}):
-\begin{itemize}
-    \item \code{str}: lungime \code{uint16_t} urmată de octeți UTF-8 (fără caracter nul);
-    \item \code{u8}, \code{u32}, \code{u64}: întregi fără semn pe 1, 4, respectiv 8 octeți;
-    \item \code{bytes}: lungime \code{uint32_t} urmată de date binare brute (pentru chunk-uri).
-\end{itemize}
+Constantele protocolului sunt: \code{PCSP_VERSION = 0x01}, dimensiunea unui chunk \code{PCSP_CHUNK_SIZE = 32768} (32~KiB), lungimea token-ului de sesiune \code{PCSP_TOKEN_LEN = 32} (hex) și dimensiunea maximă a unui fișier la încărcare de 100~MB. Câmpurile din payload folosesc 5 tipuri primitive (toate \emph{big-endian}): \code{str} (\code{uint16_t} lungime + UTF-8 fără NUL), \code{u8}, \code{u32}, \code{u64} și \code{bytes} (\code{uint32_t} lungime + date binare brute).
 
 \subsection{Comenzi și coduri de status}
 
-Toate răspunsurile serverului au \code{opcode = RESP_GENERIC (0x80)} și un cod de status în antet. În caz de eroare (\code{status != STATUS_OK}), payload-ul conține un singur câmp \code{[str mesaj_eroare]}. Specificația completă a celor 15 comenzi este prezentată în Tabelul~\ref{tab:opcodes}, iar codurile de status în Tabelul~\ref{tab:status}.
+Toate răspunsurile serverului au \code{opcode = RESP_GENERIC (0x80)}. În caz de eroare (\code{status != STATUS_OK}), payload-ul conține un singur câmp \code{[str mesaj_eroare]}. Specificația actualizată a celor 15 comenzi este prezentată în Tabelul~\ref{tab:opcodes}, iar codurile de status active în Tabelul~\ref{tab:status}.
 
 \begin{table}[H]
 \centering
-\caption{Specificația completă a celor 15 comenzi PCSP v1 (\code{Auth}: necesită autentificare).}
+\caption{Specificația completă a celor 15 comenzi PCSP v1 implementate în produsul actual.}
 \label{tab:opcodes}
 \scriptsize
-\setlength{\tabcolsep}{3pt}
+\setlength{\tabcolsep}{2.5pt}
 \renewcommand{\arraystretch}{1.2}
 \rowcolors{2}{gray!6}{white}
-\begin{tabularx}{\textwidth}{@{}ll c L{2.7cm} L{2.3cm} >{\raggedright\arraybackslash}X@{}}
+\begin{tabularx}{\textwidth}{@{}ll c L{2.6cm} L{2.8cm} >{\raggedright\arraybackslash}X@{}}
 \toprule
 \rowcolor{blue!12}
-\textbf{Op} & \textbf{Nume} & \textbf{Auth} & \textbf{Payload Cerere} & \textbf{Payload Răspuns (\code{OK})} & \textbf{Validări Server} \\
+\textbf{Op} & \textbf{Nume} & \textbf{Auth} & \textbf{Payload Cerere} & \textbf{Payload Răspuns (\code{OK})} & \textbf{Comportament Server} \\
 \midrule
-\code{0x01} & \code{CMD_REGISTER} & Nu & \code{[str user][str pass]} & \code{[str ack]} & \code{user} 3..32 (\code{alnum/_}), \code{pass} $\ge 8$ \\
-\code{0x02} & \code{CMD_LOGIN} & Nu & \code{[str user][str pass]} & \code{[str tok][str ack]} & \code{user}, \code{pass} nevide; token 32 hex \\
-\code{0x03} & \code{CMD_LOGOUT} & Da & \code{[str token]} & \code{[str ack]} + close & \code{token == session_token} \\
-\code{0x04} & \code{CMD_LIST} & Da & \code{[str tok][str dir]} & \code{[str ack]} & \code{dir[0]=='/'}, fără \code{".."} \\
-\code{0x05} & \code{CMD_UPLOAD_INIT} & Da & \code{[str tok][str name][u64 sz][str sha]} & \code{[u32 tid][u32 csz][str ack]} & fără \code{'/'}/\code{".."}, $1\le\text{sz}\le 100$MB, 64 hex \\
-\code{0x06} & \code{CMD_UPLOAD_CHUNK} & Da & \code{[str tok][u32 tid][u32 idx][bytes]} & \code{[str ack]} & \code{active_upload}, \code{tid} activ, \code{len > 0} \\
-\code{0x07} & \code{CMD_UPLOAD_FINISH} & Da & \code{[str tok][u32 tid]} & \code{[u32 fid][str ack]} & \code{active_upload}, \code{tid} activ \\
-\code{0x08} & \code{CMD_DOWNLOAD_INIT} & Da & \code{[str tok][u32 fid]} & \code{[str ack]} & \code{file_id > 0} \\
-\code{0x09} & \code{CMD_DOWNLOAD_CHUNK} & Da & \code{[str tok][u32 fid][u32 idx]} & \code{[str ack]} & \code{file_id > 0} \\
-\code{0x0A} & \code{CMD_DELETE} & Da & \code{[str tok][u32 fid]} & \code{[str ack]} & \code{file_id > 0} \\
-\code{0x0B} & \code{CMD_SHARE} & Da & \code{[str tok][u32 fid][str tgt][u8 perm]} & \code{[str ack]} & \code{fid > 0}, \code{tgt} valid, \code{perm} $\in\{1,2\}$ \\
-\code{0x0C} & \code{CMD_UNSHARE} & Da & \code{[str tok][u32 fid][str tgt]} & \code{[str ack]} & \code{fid > 0}, \code{tgt} valid \\
-\code{0x0D} & \code{CMD_FILE_INFO} & Da & \code{[str tok][u32 fid]} & \code{[str ack]} & \code{file_id > 0} \\
-\code{0x0E} & \code{CMD_RECOVER} & Da & \code{[str tok][u32 fid]} & \code{[str ack]} & \code{file_id > 0} \\
-\code{0x0F} & \code{CMD_PING} & Nu & \emph{(gol, 0 octeți)} & \code{[str "PONG"]} & \code{payload_len == 0} \\
+\code{0x01} & \code{CMD_REGISTER} & Nu & \code{[str user][str pass]} & \code{[str ack]} & Salt 16B + PBKDF2 $\rightarrow$ \code{db_create_user} (\code{ERR_AUTH_FAILED} dacă există) \\
+\code{0x02} & \code{CMD_LOGIN} & Nu & \code{[str user][str pass]} & \code{[str tok][str ack]} & Verifică PBKDF2 $\rightarrow$ \code{session_create} (token 32 hex) \\
+\code{0x03} & \code{CMD_LOGOUT} & Da & \code{[str token]} & \code{[str ack]} + close & \code{session_remove}, \code{SSL_shutdown}, curăță transferuri \\
+\code{0x04} & \code{CMD_LIST} & Da & \code{[str tok][str dir]} & \code{[u32 cnt]} + \code{cnt}$\times$\code{[u32 id][str name][u64 sz][str owner][u8 perm][u8 ok]} & Listează fișierele proprii/partajate + \code{storage_verify_file} \\
+\code{0x05} & \code{CMD_UPLOAD_INIT} & Da & \code{[str tok][str name][u64 sz][str sha]} & \code{[u32 tid][u32 csz][str ack]} & Creează \code{storage/tmp/up_<cid>_<tid>.tmp} (\code{0600}) \\
+\code{0x06} & \code{CMD_UPLOAD_CHUNK} & Da & \code{[str tok][u32 tid][u32 idx][bytes]} & \code{[str ack]} & Verifică \code{idx == next_chunk_idx}, limită dimensiune, scrie în \code{.tmp} \\
+\code{0x07} & \code{CMD_UPLOAD_FINISH} & Da & \code{[str tok][u32 tid]} & \code{[u32 fid][str ack]} & Verifică size + SHA-256, criptează AES-GCM, DB + 4 blocuri XOR, șterge \code{.tmp} \\
+\code{0x08} & \code{CMD_DOWNLOAD_INIT} & Da & \code{[str tok][u32 fid]} & \code{[str name][u64 sz][u32 chunks][str sha]} & ACL $\ge 1$, \code{storage_load_file} (auto-XOR), decrypt AES-GCM, SHA-256 \\
+\code{0x09} & \code{CMD_DOWNLOAD_CHUNK} & Da & \code{[str tok][u32 fid][u32 idx]} & \code{[u32 idx][bytes raw]} & Trimite felia de 32 KiB; eliberează buffer-ul la ultimul chunk \\
+\code{0x0A} & \code{CMD_DELETE} & Da & \code{[str tok][u32 fid]} & \code{[str ack]} & ACL $\ge 2$ (Owner/RW) $\rightarrow$ \code{storage_delete_file} + \code{db_delete_file} \\
+\code{0x0B} & \code{CMD_SHARE} & Da & \code{[str tok][u32 fid][str tgt][u8 perm]} & \code{[str ack]} & Doar Owner (\code{perm==3}), fără auto-share $\rightarrow$ \code{db_upsert_share} \\
+\code{0x0C} & \code{CMD_UNSHARE} & Da & \code{[str tok][u32 fid][str tgt]} & \code{[str ack]} & Doar Owner $\rightarrow$ \code{db_delete_share} \\
+\code{0x0D} & \code{CMD_FILE_INFO} & Da & \code{[str tok][u32 fid]} & \code{[str info]} & ACL $\ge 1$, metadate, SHA-256 și status \code{node_0..2}, \code{node_parity} \\
+\code{0x0E} & \code{CMD_RECOVER} & Da & \code{[str tok][u32 fid]} & \code{[str msg]} & ACL $\ge 1$, reconstrucție XOR 1 bloc (sau \code{ERR_INTEGRITY_FAILED} la $\ge 2$) \\
+\code{0x0F} & \code{CMD_PING} & Nu & \emph{(gol, 0 octeți)} & \code{[str "PONG"]} & Verificare disponibilitate conexiune TLS \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -282,54 +337,68 @@ Toate răspunsurile serverului au \code{opcode = RESP_GENERIC (0x80)} și un cod
 \code{0x0000} & \code{STATUS_OK} & Operație executată cu succes. \\
 \code{0x0100} & \code{ERR_INVALID_VERSION} & Versiunea din antet este diferită de \code{0x01}. \\
 \code{0x0101} & \code{ERR_UNKNOWN_OPCODE} & Cod de operație nerecunoscut de server. \\
-\code{0x0102} & \code{ERR_BAD_PARAMS} & Payload malformat sau parametri invalizi. \\
-\code{0x0103} & \code{ERR_PAYLOAD_TOO_LARGE} & \code{payload_len} depășește limita de 65536 octeți. \\
-\code{0x0200} & \code{ERR_UNAUTHORIZED} & Sesiune neautentificată sau token invalid. \\
-\code{0x0201} & \code{ERR_FORBIDDEN} & Rezervat (faza 2): acces interzis la resursă / ACL insuficient. \\
-\code{0x0202} & \code{ERR_AUTH_FAILED} & Rezervat (faza 2): credențiale incorecte la autentificare. \\
-\code{0x0300} & \code{ERR_NOT_FOUND} & Rezervat (faza 2): fișier sau director inexistent. \\
-\code{0x0301} & \code{ERR_INTEGRITY_FAILED} & Rezervat (faza 2): eșec la verificarea SHA-256 / paritate. \\
-\code{0x0500} & \code{ERR_INTERNAL} & Eroare internă sau pierdere a conexiunii TCP pe client. \\
+\code{0x0102} & \code{ERR_BAD_PARAMS} & Payload malformat, parametri invalizi, ordine greșită de chunk-uri sau auto-partajare. \\
+\code{0x0103} & \code{ERR_PAYLOAD_TOO_LARGE} & \code{payload_len} depășește limita de 65\,536 octeți. \\
+\code{0x0200} & \code{ERR_UNAUTHORIZED} & Sesiune neautentificată sau token invalid/expirat. \\
+\code{0x0201} & \code{ERR_FORBIDDEN} & Permisiune ACL insuficientă pentru operația cerută. \\
+\code{0x0202} & \code{ERR_AUTH_FAILED} & Credențiale incorecte la autentificare sau nume de utilizator duplicat la înregistrare. \\
+\code{0x0300} & \code{ERR_NOT_FOUND} & Fișier, utilizator țintă sau partajare inexistentă. \\
+\code{0x0301} & \code{ERR_INTEGRITY_FAILED} & Eșec la verificarea SHA-256, tag AES-GCM invalid sau $\ge 2$ blocuri XOR corupte. \\
+\code{0x0500} & \code{ERR_INTERNAL} & Eroare internă server/client sau pierderea conexiunii TLS. \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
 % ============================================================================
-\section{Scenarii de Utilizare}
+\section{Scenarii de Utilizare și Validare}
 % ============================================================================
+
+Funcționalitatea sistemului este validată atât prin teste unitare dedicate (\code{test_protocol}, \code{test_crypto}, \code{test_db}, \code{test_storage}), cât și prin teste de integrare client--server peste TLS (inclusiv sub \emph{AddressSanitizer} și \emph{UndefinedBehaviorSanitizer}).
 
 \subsection{Scenarii de execuție cu succes}
 
 \begin{enumerate}
-    \item \textbf{S1 --- Înregistrare, autentificare și listare.} Utilizatorul se conectează la server din interfața GTK~3, introduce un nume de utilizator și o parolă (minim 8 caractere) și apasă \emph{Register} $\rightarrow$ serverul confirmă cu \code{STATUS_OK}. La \emph{Login}, serverul generează un token de sesiune și îl returnează clientului, care trece pe ecranul principal. Ulterior, cererea \code{CMD_LIST} pentru \code{"/docs"} este confirmată cu \code{STATUS_OK}.
-    \item \textbf{S2 --- Încărcare fișier în 3 pași.} Din ecranul principal, utilizatorul alege un fișier local. Clientul trimite \code{CMD_UPLOAD_INIT} (primește \code{transfer_id}), apoi \code{CMD_UPLOAD_CHUNK} cu datele fișierului și la final \code{CMD_UPLOAD_FINISH} (primește \code{file_id}). Fișierul apare în tabel cu statusul \code{Uploaded}.
-    \item \textbf{S3 --- Partajare, descărcare și recuperare (multi-client).} Doi clienți se conectează simultan la server. Primul partajează un fișier către al doilea (\code{CMD_SHARE}), al doilea inițiază descărcarea (\code{CMD_DOWNLOAD_INIT} și \code{CMD_DOWNLOAD_CHUNK}), iar apoi primul revocă accesul (\code{CMD_UNSHARE}), șterge fișierul (\code{CMD_DELETE}) și îl recuperează (\code{CMD_RECOVER}). La final, ambii se deconectează cu \code{CMD_LOGOUT}.
+    \item \textbf{S1 --- Înregistrare, autentificare și upload multi-chunk criptat.} Utilizatorul \code{ana} se conectează prin TLS la server, creează contul (\code{CMD_REGISTER}) și se autentifică (\code{CMD_LOGIN}). Clientul declanșează automat \code{CMD_LIST}, apoi \code{ana} încarcă un fișier binar de 150~KB. Bara de progres evoluează pe durata celor 5 chunk-uri, serverul verifică SHA-256, criptează cu AES-256-GCM și salvează cele 4 blocuri \code{.blk} în \code{storage/node_*}; pe disc nu există nicio secvență din textul clar, iar fișierul apare imediat în tabel cu \code{Owner} și \code{4/4 OK}.
+    \item \textbf{S2 --- Partajare și descărcare între doi clienți.} Un al doilea client autentificat ca \code{ion} nu vede inițial fișierul. După ce \code{ana} execută \code{CMD_SHARE} cu permisiune \code{R} către \code{ion}, fișierul apare în lista lui \code{ion} cu permisiunea \code{R}. \code{ion} apasă \emph{Download}, alege calea din \code{GtkFileChooserDialog} și descarcă fișierul pe chunk-uri; clientul verifică la final că SHA-256 al fișierului salvat este identic cu originalul.
+    \item \textbf{S3 --- Detecție corupere și auto-recuperare XOR.} Dacă blocul \code{storage/node_1/<file_id>.blk} este corupt sau șters de pe disc, \code{CMD_LIST} raportează \code{3/4 Degraded}, iar \code{CMD_FILE_INFO} indică exact \code{node_1=CORRUPT}. Apelarea \code{CMD_RECOVER} (sau direct \code{CMD_DOWNLOAD}) reconstruiește blocul lipsă prin XOR din celelalte 3 noduri, readuce starea la \code{4/4 OK} și livrează fișierul intact.
 \end{enumerate}
 
 \subsection{Scenarii de eșec}
 
 \begin{enumerate}
-    \item \textbf{E1 --- Comandă fără autentificare.} După conectarea TCP, utilizatorul trimite \code{CMD_LIST} fără să se autentifice înainte $\rightarrow$ serverul respinge cererea cu \code{ERR_UNAUTHORIZED} și mesajul \code{"Autentificare necesara"}.
-    \item \textbf{E2 --- Parametri invalizi.} Utilizatorul trimite \code{file_id = 0} la partajare sau o cale invalidă cu \code{".."} la listare (\code{"/docs/../secret"}) $\rightarrow$ serverul detectează eroarea și răspunde cu \code{ERR_BAD_PARAMS}.
-    \item \textbf{E3 --- Cadru invalid sau pierderea conexiunii.} La o versiune de protocol greșită sau un opcode necunoscut, serverul răspunde cu \code{ERR_INVALID_VERSION}, respectiv \code{ERR_UNKNOWN_OPCODE}. Dacă serverul se oprește brusc în timpul unei comenzi, clientul detectează pierderea conexiunii TCP, afișează \code{ERR_INTERNAL} și revine la ecranul de autentificare.
+    \item \textbf{E1 --- Autentificare eșuată și acces neautentificat.} Încercarea de \code{CMD_LOGIN} cu parolă greșită sau \code{CMD_REGISTER} cu un utilizator existent este respinsă cu \code{ERR_AUTH_FAILED}. Trimiterea \code{CMD_LIST} fără autentificare prealabilă este respinsă cu \code{ERR_UNAUTHORIZED}.
+    \item \textbf{E2 --- Încălcarea controlului de acces (ACL).} Utilizatorul \code{ion} (având doar permisiune \code{R}) încearcă \code{CMD_DELETE} sau \code{CMD_SHARE} pe fișierul partajat $\rightarrow$ serverul răspunde cu \code{ERR_FORBIDDEN}. Un al treilea utilizator fără acces (\code{charlie}) primește \code{ERR_FORBIDDEN} la \code{CMD_DOWNLOAD_INIT}, iar un \code{file_id} inexistent întoarce \code{ERR_NOT_FOUND}.
+    \item \textbf{E3 --- Corupere dublă și deconectare bruscă în timpul transferului.} Coruperea simultană a două noduri (\code{node_0} și \code{node_2}) depășește capacitatea de corecție a parității XOR, astfel încât \code{CMD_RECOVER} și \code{CMD_DOWNLOAD_INIT} întorc \code{ERR_INTEGRITY_FAILED}. La o deconectare bruscă a clientului după \code{CMD_UPLOAD_CHUNK}, thread-ul serverului șterge automat fișierul temporar din \code{storage/tmp/} și eliberează toate resursele sesiunii.
 \end{enumerate}
 
 % ============================================================================
 \section{Concluzii}
 % ============================================================================
 
-Soluția implementată oferă o bază completă de comunicație și concurență pentru sistemul \emph{Personal Cloud Storage}: un server TCP multi-threaded și un client grafic GTK~3, capabile să schimbe și să valideze toate cele 15 comenzi ale protocolului binar PCSP v1.
+Produsul final \emph{Personal Cloud Storage} implementează un sistem complet de stocare și partajare în cloud în C11: comunicație securizată prin TLS~1.2+/1.3 cu protocolul binar PCSP v1, server concurent multi-threaded cu registru global de sesiuni, persistență și ACL în SQLite~3, criptare autentificată AES-256-GCM în repaus, stocare redundantă XOR cu auto-recuperare și client grafic GTK~3 cu transferuri multi-chunk și bară de progres.
 
-Ca îmbunătățiri viitoare pentru produsul final, se pot adăuga:
+Ca direcții de extindere ulterioară a sistemului se pot considera:
 \begin{itemize}
-    \item \textbf{Securitate:} criptarea comunicației cu TLS (OpenSSL) și verificarea reală a integrității fișierelor prin SHA-256;
-    \item \textbf{Persistență:} stocarea utilizatorilor, a metadatelor și a permisiunilor într-o bază de date SQLite, împreună cu salvarea fișierelor pe disc și blocuri de paritate XOR;
-    \item \textbf{Scalabilitate și UX:} înlocuirea modelului \emph{thread-per-client} cu un \emph{thread pool} și adăugarea unei bare de progres în interfață pentru fișiere mari.
+    \item \textbf{Scalabilitate:} înlocuirea modelului \emph{thread-per-client} cu o arhitectură bazată pe \emph{thread pool} și multiplexare I/O (\code{epoll}) pentru mii de conexiuni simultane;
+    \item \textbf{Redundanță avansată:} generalizarea schemei XOR (care tolerează 1 nod defect) la coduri \emph{Reed--Solomon} pentru tolerarea a $k \ge 2$ noduri defecte simultan și distribuirea nodurilor pe mașini fizice separate;
+    \item \textbf{Funcționalități și PKI:} suport complet pentru ierarhii de directoare, versionarea fișierelor și utilizarea certificatelor semnate de o autoritate publică (ex. Let's Encrypt) pentru acces direct fără distribuirea manuală a certificatului serverului.
 \end{itemize}
 
-\begin{thebibliography}{8}
+\begin{thebibliography}{10}
 \bibitem{rfc9293}
 Eddy, W.: RFC 9293: Transmission Control Protocol (TCP). IETF (2022)
+
+\bibitem{rfc8446}
+Rescorla, E.: RFC 8446: The Transport Layer Security (TLS) Protocol Version 1.3. IETF (2018)
+
+\bibitem{openssl3}
+OpenSSL Software Foundation: OpenSSL 3.x Documentation --- LibSSL and LibCrypto EVP API. \url{https://docs.openssl.org/}
+
+\bibitem{nist_gcm}
+Dworkin, M.: NIST Special Publication 800-38D: Recommendation for Block Cipher Modes of Operation: Galois/Counter Mode (GCM) and GMAC. NIST (2007)
+
+\bibitem{sqlite3}
+Hipp, D.R. et al.: SQLite C/C++ Interface Documentation (Prepared Statements \& WAL Mode). \url{https://www.sqlite.org/c3ref/intro.html}
 
 \bibitem{posix2017}
 IEEE / The Open Group: POSIX.1-2017 (IEEE Std 1003.1-2017) --- Threads and Sockets Interfaces (2018)
